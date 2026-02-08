@@ -100,6 +100,7 @@ end)
 
 core.register_on_leaveplayer(function(player)
     XBows.player_bow_sneak[player:get_player_name()] = nil
+    XBowsQuiver.quiver_empty_state[player:get_player_name()] = nil
 end)
 
 if XBows.settings.x_bows_show_3d_quiver and XBows.player_api then

@@ -2592,7 +2592,11 @@ function XBowsQuiver.ui_register_page(self)
 end
 
 function XBowsQuiver.show_3d_quiver(self, player, props)
-    if not XBows.settings.x_bows_show_3d_quiver or not XBows.player_api then
+    if not XBows.settings.x_bows_show_3d_quiver then
+        return
+    end
+
+    if not XBows.player_api then
         return
     end
 
@@ -2700,7 +2704,7 @@ function XBowsQuiver.show_3d_quiver(self, player, props)
 end
 
 function XBowsQuiver.hide_3d_quiver(self, player)
-    if not XBows.settings.x_bows_show_3d_quiver or not XBows.player_api then
+    if not XBows.player_api then
         return
     end
 
