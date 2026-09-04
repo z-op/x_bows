@@ -1,6 +1,6 @@
 --[[
     X Bows. Adds bow and arrows with API.
-    Copyright (C) 2025 SaKeL
+    Copyright (C) 2026 SaKeL
 
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
@@ -19,11 +19,11 @@
 local S = core.get_translator(core.get_current_modname())
 
 ---Check if table contains value
----@param table table
+---@param tbl table
 ---@param value string|number
 ---@return boolean
-local function table_contains(table, value)
-    for _, v in ipairs(table) do
+local function table_contains(tbl, value)
+    for _, v in ipairs(tbl) do
         if v == value then
             return true
         end
@@ -43,8 +43,8 @@ end
 
 ---@type XBows
 XBows = {
-    pvp = core.settings:get_bool('enable_pvp') or false,
-    creative = core.settings:get_bool('creative_mode') or false,
+    pvp = core.settings:get_bool('enable_pvp', true),
+    creative = core.settings:get_bool('creative_mode', false),
     mesecons = core.get_modpath('mesecons'),
     playerphysics = core.get_modpath('playerphysics'),
     player_monoids = core.get_modpath('player_monoids'),
@@ -63,8 +63,10 @@ XBows = {
     registered_particle_spawners = {},
     registered_entities = {},
     player_bow_sneak = {},
+    arrow_velocity = 58,
+    arrow_gravity = -19.62,
     settings = {
-        x_bows_attach_arrows_to_entities = core.settings:get_bool('x_bows_attach_arrows_to_entities', false),
+        x_bows_attach_arrows_to_entities = core.settings:get_bool('x_bows_attach_arrows_to_entities', true),
         x_bows_show_damage_numbers = core.settings:get_bool('x_bows_show_damage_numbers', false),
         x_bows_show_3d_quiver = core.settings:get_bool('x_bows_show_3d_quiver', false),
         x_bows_enable_arrow_wood= core.settings:get_bool('x_bows_enable_arrow_wood', true),
@@ -75,6 +77,7 @@ XBows = {
         x_bows_enable_arrow_diamond= core.settings:get_bool('x_bows_enable_arrow_diamond', true)
     },
     charge_sound_after_job = {},
+    last_shot_time = {},
     fallback_quiver = not core.global_exists('sfinv')
         and not core.global_exists('unified_inventory')
         and not core.global_exists('i3')
@@ -123,7 +126,7 @@ end
 ---@param allowed_ammunition string[]
 ---@return nil
 function XBows.update_bow_allowed_ammunition(self, name, allowed_ammunition)
-    local _name = 'x_bows:' .. name
+    local _name = name:find(':') and name or ('x_bows:' .. name)
     local def = self.registered_bows[_name]
 
     if not def then
@@ -133,12 +136,18 @@ function XBows.update_bow_allowed_ammunition(self, name, allowed_ammunition)
     local def_copy = table.copy(def)
 
     core.unregister_item(_name)
+    core.unregister_item(_name .. '_semi_charged')
+    core.unregister_item(_name .. '_charged')
 
+    def_copy.custom.allowed_ammunition = def_copy.custom.allowed_ammunition or {}
     for _, v in ipairs(allowed_ammunition) do
-        table.insert(def_copy.custom.allowed_ammunition, v)
+        if not table_contains(def_copy.custom.allowed_ammunition, v) then
+            table.insert(def_copy.custom.allowed_ammunition, v)
+        end
     end
 
-    self:register_bow(name, def_copy, true)
+    local clean_name = name:find(':') and name:match(':(.+)$') or name
+    self:register_bow(clean_name, def_copy, true)
 end
 
 ---Reset charged bow to uncharged bow, this will return the arrow item to the inventory also
@@ -154,6 +163,14 @@ function XBows.reset_charged_bow(self, player, includeWielded)
         return
     end
 
+    if _includeWielded and self.charge_sound_after_job[player:get_player_name()] then
+        for _, v in pairs(self.charge_sound_after_job[player:get_player_name()]) do
+            v:cancel()
+        end
+
+        self.charge_sound_after_job[player:get_player_name()] = {}
+    end
+
     local inv_list = inv:get_list('main')
 
     for i, st in ipairs(inv_list) do
@@ -167,56 +184,64 @@ function XBows.reset_charged_bow(self, player, includeWielded)
             and core.get_item_group(st_name, 'bow_charged') ~= 0
         then
             local item_meta = st:get_meta()
-            local arrow_itemstack = ItemStack(core.deserialize(item_meta:get_string('arrow_itemstack_string')))
+            local arrow_data = core.deserialize(item_meta:get_string('arrow_itemstack_string'))
+            local arrow_itemstack = arrow_data and ItemStack(arrow_data)
             local is_enchanted = item_meta:get_int('is_enchanted') == 1
             local is_infinity = false
 
             if is_enchanted then
                 local enchantments = core.deserialize(item_meta:get_string('x_enchanting'))
 
-                if enchantments.infinity and enchantments.infinity.value > 0 then
+                if enchantments and enchantments.infinity and enchantments.infinity.value > 0 then
                     is_infinity = true
                 end
             end
 
             ---return arrow
-            if arrow_itemstack and not self:is_creative(player:get_player_name()) and not is_infinity then
+            if arrow_itemstack and not arrow_itemstack:is_empty() and not self:is_creative(player:get_player_name()) and not is_infinity then
                 local arrow_meta = arrow_itemstack:get_meta()
                 local is_arrow_from_quiver = arrow_meta:get_int('is_arrow_from_quiver') ~= 0
-                local quiver_stack = inv:get_stack('x_bows:quiver_inv', 1)
-                local quiver_meta = quiver_stack:get_meta()
                 local quiver_id = arrow_meta:get_string('quiver_id')
-                local detached_inv = XBowsQuiver:get_or_create_detached_inv(
-                    quiver_id,
-                    player:get_player_name(),
-                    quiver_meta:get_string('quiver_items')
-                )
+                local returned = false
 
-                if is_arrow_from_quiver
-                    and detached_inv:room_for_item('main', { name = arrow_itemstack:get_name() })
-                    and not quiver_stack:is_empty()
-                then
-                    -- Add arrow back to quiver inventory
-                    detached_inv:add_item('main', arrow_itemstack:get_name())
-                    XBowsQuiver:save(detached_inv, player, true)
-                elseif inv:room_for_item('x_bows:arrow_inv', { name = arrow_itemstack:get_name() }) then
-                    -- Add arrow back to arrow inventory
-                    inv:add_item('x_bows:arrow_inv', arrow_itemstack:get_name())
-                    -- Add arrow back to main inventory
-                elseif inv:room_for_item('main', { name = arrow_itemstack:get_name() }) then
-                    inv:add_item('main', arrow_itemstack:get_name())
-                else
-                    -- Drop the arrow on the ground (no space in any inventory)
-                    core.item_drop(
-                        ItemStack({ name = arrow_itemstack:get_name(), count = 1 }),
-                        player,
-                        player:get_pos()
-                    )
+                if is_arrow_from_quiver and quiver_id ~= '' then
+                    local detached_inv = XBowsQuiver:get_or_create_detached_inv(quiver_id, player:get_player_name())
+                    if detached_inv and detached_inv:room_for_item('main', { name = arrow_itemstack:get_name() }) then
+                        detached_inv:add_item('main', arrow_itemstack:get_name())
+                        if XBowsQuiver:save(detached_inv, player, true) then
+                            returned = true
+                        else
+                            -- Quiver not in player inventory; rollback detached inv so arrow returns to player
+                            detached_inv:take_item('main', arrow_itemstack:get_name())
+                            returned = false
+                        end
+                    end
+                end
+
+                if not returned then
+                    if inv:room_for_item('x_bows:arrow_inv', { name = arrow_itemstack:get_name() }) then
+                        -- Add arrow back to arrow inventory
+                        inv:add_item('x_bows:arrow_inv', arrow_itemstack:get_name())
+                    elseif inv:room_for_item('main', { name = arrow_itemstack:get_name() }) then
+                        -- Add arrow back to main inventory
+                        inv:add_item('main', arrow_itemstack:get_name())
+                    else
+                        -- Drop the arrow on the ground (no space in any inventory)
+                        core.item_drop(
+                            ItemStack({ name = arrow_itemstack:get_name(), count = 1 }),
+                            player,
+                            player:get_pos()
+                        )
+                    end
                 end
             end
 
             --reset bow to uncharged bow
-            local new_stack = ItemStack(mergeTables(st:to_table(), { name = x_bows_registered_bow_def.custom.name }))
+            local new_stack = ItemStack(st)
+            new_stack:set_name(x_bows_registered_bow_def.custom.name)
+            local new_meta = new_stack:get_meta()
+            new_meta:set_string('arrow_itemstack_string', '')
+            new_meta:set_string('time_load', '')
 
             XBows:set_wielditem_images(new_stack, new_stack:get_name())
 
@@ -238,22 +263,32 @@ function XBows.register_bow(self, name, def, override)
 
     local mod_name = def.custom.mod_name or 'x_bows'
     def.custom.name = mod_name .. ':' .. name
+    def.custom.name_semi_charged = mod_name .. ':' .. name .. '_semi_charged'
     def.custom.name_charged = mod_name .. ':' .. name .. '_charged'
     def.short_description = def.short_description
     def.description = override and def.short_description or (def.description or name)
     def.custom.uses = def.custom.uses or 150
     def.groups = mergeTables({ bow = 1, flammable = 1, enchantability = 1 }, def.groups or {})
+    def.custom.groups_semi_charged = mergeTables(
+        { bow_charged = 1, bow_semi_charged = 1, flammable = 1, not_in_creative_inventory = 1 },
+        def.groups or {}
+    )
     def.custom.groups_charged = mergeTables(
         { bow_charged = 1, flammable = 1, not_in_creative_inventory = 1 },
         def.groups or {}
     )
-    def.custom.strength = def.custom.strength or 30
+    def.custom.strength = def.custom.strength or self.arrow_velocity or 58
     def.custom.allowed_ammunition = def.custom.allowed_ammunition or nil
     def.custom.sound_load = def.custom.sound_load or 'x_bows_bow_load'
     def.custom.sound_hit = def.custom.sound_hit or 'x_bows_arrow_hit'
     def.custom.sound_shoot = def.custom.sound_shoot or 'x_bows_bow_shoot'
     def.custom.sound_shoot_crit = def.custom.sound_shoot_crit or 'x_bows_bow_shoot_crit'
-    def.custom.gravity = def.custom.gravity or -10
+    if def.custom.sound_loaded == nil then
+        def.custom.sound_loaded = 'x_bows_bow_loaded'
+    end
+    def.custom.sound_semi_charged = def.custom.sound_semi_charged or nil
+    def.custom.gravity = def.custom.gravity or self.arrow_gravity or -19.62
+    def.custom.has_semi_charged = (def.custom.inventory_image_semi_charged ~= nil) or (name == 'bow_wood')
 
     if def.custom.crit_chance then
         def.description = def.description .. '\n' .. core.colorize('#00FF00', S('Critical Arrow Chance') .. ': '
@@ -274,7 +309,21 @@ function XBows.register_bow(self, name, def, override)
     end
 
     self.registered_bows[def.custom.name] = def
+    self.registered_bows[def.custom.name_semi_charged] = def
     self.registered_bows[def.custom.name_charged] = def
+
+    ---Tool capabilities with 0 fleshy damage for charged bows to prevent melee punches while aiming/shooting
+    local charged_bow_tool_capabilities = {
+        full_punch_interval = 2.0,
+        max_drop_level = 0,
+        groupcaps = {},
+        damage_groups = { fleshy = 0 },
+    }
+
+    ---wield scales
+    local base_wield_scale = def.wield_scale or def.custom.wield_scale or { x = 2, y = 2, z = 1.5 }
+    local semi_charged_wield_scale = def.custom.wield_scale_semi_charged or base_wield_scale
+    local charged_wield_scale = def.custom.wield_scale_charged or base_wield_scale
 
     ---not charged bow
     core.register_tool(override and ':' .. def.custom.name or def.custom.name, {
@@ -282,7 +331,7 @@ function XBows.register_bow(self, name, def, override)
         inventory_image = def.inventory_image or 'x_bows_bow_wood.png',
         wield_image = def.wield_image or def.inventory_image,
         groups = def.groups,
-        wield_scale = { x = 2, y = 2, z = 1.5 },
+        wield_scale = base_wield_scale,
         ---@param itemstack ItemStack
         ---@param placer ObjectRef|nil
         ---@param pointed_thing PointedThingDef
@@ -303,14 +352,24 @@ function XBows.register_bow(self, name, def, override)
         end
     })
 
-    ---charged bow
-    core.register_tool(override and ':' .. def.custom.name_charged or def.custom.name_charged, {
+    ---semi charged bow images (if semi-charged texture is not configured, fall back to charged texture)
+    local default_semi_charged_image = (name == 'bow_wood') and 'x_bows_bow_wood_semi_charged.png'
+        or (def.custom.inventory_image_charged or 'x_bows_bow_wood_charged.png')
+    local semi_charged_inv_image = def.custom.inventory_image_semi_charged or default_semi_charged_image
+    local semi_charged_wield_image = def.custom.wield_image_semi_charged
+        or (def.custom.inventory_image_semi_charged and def.custom.inventory_image_semi_charged)
+        or def.custom.wield_image_charged
+        or def.wield_image
+        or semi_charged_inv_image
+
+    core.register_tool(override and ':' .. def.custom.name_semi_charged or def.custom.name_semi_charged, {
         description = def.description,
-        inventory_image = def.custom.inventory_image_charged or 'x_bows_bow_wood_charged.png',
-        wield_image = def.custom.wield_image_charged or def.custom.inventory_image_charged,
-        groups = def.custom.groups_charged,
-        wield_scale = { x = 2, y = 2, z = 1.5 },
+        inventory_image = semi_charged_inv_image,
+        wield_image = semi_charged_wield_image,
+        groups = def.custom.groups_semi_charged,
+        wield_scale = semi_charged_wield_scale,
         range = 0,
+        tool_capabilities = charged_bow_tool_capabilities,
         ---@param itemstack ItemStack
         ---@param user ObjectRef|nil
         ---@param pointed_thing PointedThingDef
@@ -333,16 +392,17 @@ function XBows.register_bow(self, name, def, override)
                 if is_enchanted then
                     local enchantments = core.deserialize(item_meta:get_string('x_enchanting'))
 
-                    if enchantments.infinity and enchantments.infinity.value > 0 then
+                    if enchantments and enchantments.infinity and enchantments.infinity.value > 0 then
                         is_infinity = true
                     end
                 end
 
                 if not is_infinity then
-                    local arrow_itemstack = ItemStack(core.deserialize(item_meta:get_string('arrow_itemstack_string')))
+                    local arrow_data = core.deserialize(item_meta:get_string('arrow_itemstack_string'))
+                    local arrow_itemstack = arrow_data and ItemStack(arrow_data)
 
                     ---return arrow
-                    if arrow_itemstack and not self:is_creative(dropper:get_player_name()) then
+                    if arrow_itemstack and not arrow_itemstack:is_empty() and not self:is_creative(dropper:get_player_name()) then
                         core.item_drop(
                             ItemStack({ name = arrow_itemstack:get_name(), count = 1 }),
                             dropper,
@@ -351,6 +411,73 @@ function XBows.register_bow(self, name, def, override)
                     end
                 end
 
+                item_meta:set_string('arrow_itemstack_string', '')
+                item_meta:set_string('time_load', '')
+                itemstack:set_name(def.custom.name)
+
+                XBows:set_wielditem_images(itemstack, def.custom.name)
+
+                ---returns leftover itemstack
+                return core.item_drop(itemstack, dropper, pos)
+            end
+        end
+    })
+
+    ---charged bow images
+    local charged_inv_image = def.custom.inventory_image_charged or 'x_bows_bow_wood_charged.png'
+    local charged_wield_image = def.custom.wield_image_charged or def.wield_image or charged_inv_image
+
+    core.register_tool(override and ':' .. def.custom.name_charged or def.custom.name_charged, {
+        description = def.description,
+        inventory_image = charged_inv_image,
+        wield_image = charged_wield_image,
+        groups = def.custom.groups_charged,
+        wield_scale = charged_wield_scale,
+        range = 0,
+        tool_capabilities = charged_bow_tool_capabilities,
+        ---@param itemstack ItemStack
+        ---@param user ObjectRef|nil
+        ---@param pointed_thing PointedThingDef
+        ---@return ItemStack|nil
+        on_use = function(itemstack, user, pointed_thing)
+            if user then
+                return self:shoot(itemstack, user, pointed_thing)
+            end
+        end,
+        ---@param itemstack ItemStack
+        ---@param dropper ObjectRef|nil
+        ---@param pos Vector
+        ---@return ItemStack|nil
+        on_drop = function(itemstack, dropper, pos)
+            if dropper then
+                local item_meta = itemstack:get_meta()
+                local is_enchanted = item_meta:get_int('is_enchanted') == 1
+                local is_infinity = false
+
+                if is_enchanted then
+                    local enchantments = core.deserialize(item_meta:get_string('x_enchanting'))
+
+                    if enchantments and enchantments.infinity and enchantments.infinity.value > 0 then
+                        is_infinity = true
+                    end
+                end
+
+                if not is_infinity then
+                    local arrow_data = core.deserialize(item_meta:get_string('arrow_itemstack_string'))
+                    local arrow_itemstack = arrow_data and ItemStack(arrow_data)
+
+                    ---return arrow
+                    if arrow_itemstack and not arrow_itemstack:is_empty() and not self:is_creative(dropper:get_player_name()) then
+                        core.item_drop(
+                            ItemStack({ name = arrow_itemstack:get_name(), count = 1 }),
+                            dropper,
+                            { x = pos.x + 0.5, y = pos.y + 0.5, z = pos.z + 0.5 }
+                        )
+                    end
+                end
+
+                item_meta:set_string('arrow_itemstack_string', '')
+                item_meta:set_string('time_load', '')
                 itemstack:set_name(def.custom.name)
 
                 XBows:set_wielditem_images(itemstack, def.custom.name)
@@ -520,6 +647,31 @@ function XBows.register_quiver(self, name, def)
         groups = def.custom.groups_charged,
         wield_scale = { x = 2, y = 2, z = 1 },
         ---@param itemstack ItemStack
+        ---@param user ObjectRef|nil
+        ---@param pointed_thing PointedThingDef
+        ---@return ItemStack|nil
+        on_secondary_use = function(itemstack, user, pointed_thing)
+            if user then
+                return self:open_quiver(itemstack, user)
+            end
+        end,
+        ---@param itemstack ItemStack
+        ---@param placer ObjectRef
+        ---@param pointed_thing PointedThingDef
+        ---@return ItemStack|nil
+        on_place = function(itemstack, placer, pointed_thing)
+            if pointed_thing.under then
+                local node = core.get_node(pointed_thing.under)
+                local node_def = core.registered_nodes[node.name]
+
+                if node_def and node_def.on_rightclick then
+                    return node_def.on_rightclick(pointed_thing.under, node, placer, itemstack, pointed_thing)
+                end
+            end
+
+            return self:open_quiver(itemstack, placer)
+        end,
+        ---@param itemstack ItemStack
         ---@param dropper ObjectRef|nil
         ---@param pos Vector
         ---@return ItemStack
@@ -555,7 +707,9 @@ function XBows.set_wielditem_images(self, wielditem, bow_name)
     local wielded_item_meta = wielditem:get_meta()
     local is_enchanted = wielded_item_meta:get_int('is_enchanted') == 1
 
-    if not is_enchanted or not XBows.x_enchanting then
+    if not is_enchanted or not XBows.x_enchanting or not core.global_exists('XEnchanting')
+        or not XEnchanting.get_glint_texture_modifier
+    then
         return
     end
 
@@ -595,9 +749,13 @@ function XBows.load(self, itemstack, user, pointed_thing)
     local inv = user:get_inventory() --[[@as InvRef]]
     local bow_name = itemstack:get_name()
     local bow_def = self.registered_bows[bow_name]
-    ---@alias ItemStackArrows {["stack"]: ItemStack, ["idx"]: number|integer}[]
+    ---@alias ItemStackArrows {["stack"]: ItemStack, ["list"]: string, ["idx"]: number|integer}[]
     ---@type ItemStackArrows
     local itemstack_arrows = {}
+
+    local bow_item_meta = itemstack:get_meta()
+    local bow_enchantments = core.deserialize(bow_item_meta:get_string('x_enchanting'))
+    local is_infinity = bow_enchantments and bow_enchantments.infinity and bow_enchantments.infinity.value > 0
 
     ---trigger right click event if pointed item has one
     if pointed_thing.under then
@@ -636,7 +794,7 @@ function XBows.load(self, itemstack, user, pointed_thing)
         local is_allowed_ammunition = self:is_allowed_ammunition(bow_name, arrow_stack:get_name())
 
         if self.registered_arrows[arrow_stack:get_name()] and is_allowed_ammunition then
-            table.insert(itemstack_arrows, { stack = arrow_stack, idx = 1 })
+            table.insert(itemstack_arrows, { stack = arrow_stack, list = 'x_bows:arrow_inv', idx = 1 })
         end
 
         ---if everything else fails
@@ -649,8 +807,8 @@ function XBows.load(self, itemstack, user, pointed_thing)
                 if not st:is_empty() and self.registered_arrows[st_name] then
                     local _is_allowed_ammunition = self:is_allowed_ammunition(bow_name, st_name)
 
-                    if self.registered_arrows[st_name] and _is_allowed_ammunition then
-                        table.insert(itemstack_arrows, { stack = st, idx = i })
+                    if _is_allowed_ammunition then
+                        table.insert(itemstack_arrows, { stack = st, list = 'main', idx = i })
                     end
                 end
             end
@@ -662,36 +820,8 @@ function XBows.load(self, itemstack, user, pointed_thing)
 
     if itemstack_arrow and bow_def then
         local _tool_capabilities = self.registered_arrows[itemstack_arrow:get_name()].custom.tool_capabilities
-
-        ---@param v_user ObjectRef
-        ---@param v_bow_name string
-        ---@param v_itemstack_arrow ItemStack
-        ---@param v_inv InvRef
-        ---@param v_itemstack_arrows ItemStackArrows
-        core.after(0, function(v_user, v_bow_name, v_itemstack_arrow, v_inv, v_itemstack_arrows)
-            local wielded_item = v_user:get_wielded_item()
-
-            if wielded_item:get_name() == v_bow_name then
-                local wielded_item_meta = wielded_item:get_meta()
-                local v_itemstack_arrow_meta = v_itemstack_arrow:get_meta()
-
-                wielded_item_meta:set_string('arrow_itemstack_string', core.serialize(v_itemstack_arrow:to_table()))
-                wielded_item_meta:set_string('time_load', tostring(core.get_us_time()))
-
-                wielded_item:set_name(v_bow_name .. '_charged')
-
-                XBows:set_wielditem_images(wielded_item, v_bow_name .. '_charged')
-
-                v_user:set_wielded_item(wielded_item)
-
-                if not self:is_creative(v_user:get_player_name())
-                    and v_itemstack_arrow_meta:get_int('is_arrow_from_quiver') ~= 1
-                then
-                    v_itemstack_arrow:take_item()
-                    v_inv:set_stack('x_bows:arrow_inv', v_itemstack_arrows[1].idx, v_itemstack_arrow)
-                end
-            end
-        end, user, bow_name, itemstack_arrow, inv, itemstack_arrows)
+        local charge_time = bow_def.custom.charge_time
+            or (_tool_capabilities.full_punch_interval * (bow_def.custom.charge_multiplier or 1.0))
 
         ---stop previous charged sound after job
         if self.charge_sound_after_job[player_name] then
@@ -704,23 +834,138 @@ function XBows.load(self, itemstack, user, pointed_thing)
             self.charge_sound_after_job[player_name] = {}
         end
 
-        ---sound plays when charge time reaches full punch interval time
-        table.insert(self.charge_sound_after_job[player_name], core.after(_tool_capabilities.full_punch_interval,
-            function(v_user, v_bow_name)
-                local wielded_item = v_user:get_wielded_item()
-                local wielded_item_name = wielded_item:get_name()
+        ---@param v_player_name string
+        ---@param v_bow_name string
+        ---@param v_itemstack_arrow ItemStack
+        ---@param v_inv InvRef
+        ---@param v_itemstack_arrows ItemStackArrows
+        core.after(0, function(v_player_name, v_bow_name, v_itemstack_arrow, v_inv, v_itemstack_arrows)
+            local v_user = core.get_player_by_name(v_player_name)
+            if not v_user or not v_user:is_valid() then
+                return
+            end
 
-                if wielded_item_name == v_bow_name .. '_charged' then
+            local wielded_item = v_user:get_wielded_item()
+
+            if wielded_item:get_name() == v_bow_name then
+                local wielded_item_meta = wielded_item:get_meta()
+                local v_itemstack_arrow_meta = v_itemstack_arrow:get_meta()
+                local arrow_taken = false
+
+                if self:is_creative(v_player_name) or is_infinity then
+                    arrow_taken = true
+                else
+                    if v_itemstack_arrow_meta:get_int('is_arrow_from_quiver') == 1 then
+                        local q_id = v_itemstack_arrow_meta:get_string('quiver_id')
+                        local q_idx = v_itemstack_arrow_meta:get_int('found_arrow_stack_idx')
+                        local detached_inv = XBowsQuiver:get_or_create_detached_inv(q_id, v_player_name)
+                        if detached_inv then
+                            local q_st = detached_inv:get_stack('main', q_idx)
+                            if q_st:get_name() == v_itemstack_arrow:get_name() and not q_st:is_empty() then
+                                q_st:take_item()
+                                detached_inv:set_stack('main', q_idx, q_st)
+                                if XBowsQuiver:save(detached_inv, v_user, true) then
+                                    arrow_taken = true
+                                else
+                                    -- Rollback detached inv if quiver wasn't found in inventory
+                                    q_st:set_count(q_st:get_count() + 1)
+                                    detached_inv:set_stack('main', q_idx, q_st)
+                                end
+                            else
+                                for k, st in ipairs(detached_inv:get_list('main')) do
+                                    if st:get_name() == v_itemstack_arrow:get_name() and not st:is_empty() then
+                                        st:take_item()
+                                        detached_inv:set_stack('main', k, st)
+                                        if XBowsQuiver:save(detached_inv, v_user, true) then
+                                            arrow_taken = true
+                                        else
+                                            st:set_count(st:get_count() + 1)
+                                            detached_inv:set_stack('main', k, st)
+                                        end
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    elseif #v_itemstack_arrows > 0 then
+                        local src_list = v_itemstack_arrows[1].list or 'x_bows:arrow_inv'
+                        local src_idx = v_itemstack_arrows[1].idx or 1
+                        local cur_st = v_inv:get_stack(src_list, src_idx)
+                        if cur_st:get_name() == v_itemstack_arrow:get_name() and not cur_st:is_empty() then
+                            cur_st:take_item()
+                            v_inv:set_stack(src_list, src_idx, cur_st)
+                            arrow_taken = true
+                        else
+                            for k, st in ipairs(v_inv:get_list(src_list)) do
+                                if st:get_name() == v_itemstack_arrow:get_name() and not st:is_empty() then
+                                    st:take_item()
+                                    v_inv:set_stack(src_list, k, st)
+                                    arrow_taken = true
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+
+                if not arrow_taken then
+                    return
+                end
+
+                wielded_item_meta:set_string('arrow_itemstack_string', core.serialize(v_itemstack_arrow:to_table()))
+                wielded_item_meta:set_string('time_load', tostring(core.get_us_time()))
+
+                wielded_item:set_name(v_bow_name .. '_semi_charged')
+
+                XBows:set_wielditem_images(wielded_item, v_bow_name .. '_semi_charged')
+
+                v_user:set_wielded_item(wielded_item, true)
+
+                if bow_def.custom.sound_semi_charged and bow_def.custom.sound_semi_charged ~= '' then
                     core.sound_play({
-                        name = 'x_bows_bow_loaded',
+                        name = bow_def.custom.sound_semi_charged,
                         gain = 0.6
                     }, {
-                        to_player = v_user:get_player_name(),
+                        to_player = v_player_name,
                         pitch = math.random(7, 13) / 10,
                         object = v_user
                     }, true)
                 end
-            end, user, bow_name))
+            end
+        end, player_name, bow_name, itemstack_arrow, inv, itemstack_arrows)
+
+        ---transition from semi-charged to fully charged and play sound when charge reaches full punch interval
+        table.insert(self.charge_sound_after_job[player_name], core.after(charge_time,
+            function(v_player_name, v_bow_name)
+                local v_user = core.get_player_by_name(v_player_name)
+                if not v_user or not v_user:is_valid() then
+                    return
+                end
+
+                local wielded_item = v_user:get_wielded_item()
+                local wielded_item_name = wielded_item:get_name()
+
+                if wielded_item_name == v_bow_name .. '_semi_charged' then
+                    local new_stack = ItemStack(wielded_item)
+                    new_stack:set_name(v_bow_name .. '_charged')
+
+                    XBows:set_wielditem_images(new_stack, new_stack:get_name())
+
+                    v_user:set_wielded_item(new_stack, true)
+
+                    local sound_loaded = bow_def.custom.sound_loaded
+                    if sound_loaded and sound_loaded ~= '' then
+                        core.sound_play({
+                            name = sound_loaded,
+                            gain = 0.6
+                        }, {
+                            to_player = v_player_name,
+                            pitch = math.random(7, 13) / 10,
+                            object = v_user
+                        }, true)
+                    end
+                end
+            end, player_name, bow_name))
 
         core.sound_play({
             name = bow_def.custom.sound_load,
@@ -743,7 +988,11 @@ end
 ---@param pointed_thing? PointedThingDef
 ---@return ItemStack
 function XBows.shoot(self, itemstack, user, pointed_thing)
-    local time_shoot = core.get_us_time();
+    local time_shoot = core.get_us_time()
+    if user and user:is_player() then
+        self.last_shot_time = self.last_shot_time or {}
+        self.last_shot_time[user:get_player_name()] = time_shoot
+    end
     local meta = itemstack:get_meta()
     local time_load = tonumber(meta:get_string('time_load'))
     local tflp = (time_shoot - time_load) / 1000000
@@ -760,19 +1009,22 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
     local quiver_name = arrow_itemstack_meta:get_string('quiver_name')
     local found_arrow_stack_idx = arrow_itemstack_meta:get_int('found_arrow_stack_idx')
     local quiver_id = arrow_itemstack_meta:get_string('quiver_id')
-    local detached_inv = XBowsQuiver:get_or_create_detached_inv(
-        quiver_id,
-        user:get_player_name()
-    )
 
     ---Handle HUD and 3d Quiver
-    if is_arrow_from_quiver == 1 then
-        XBowsQuiver:udate_or_create_hud(user, detached_inv:get_list('main'), found_arrow_stack_idx)
+    if is_arrow_from_quiver == 1 and quiver_id ~= '' then
+        local detached_inv = XBowsQuiver:get_or_create_detached_inv(
+            quiver_id,
+            user:get_player_name()
+        )
 
-        if detached_inv:is_empty('main') then
-            XBowsQuiver:show_3d_quiver(user, { is_empty = true })
-        else
-            XBowsQuiver:show_3d_quiver(user)
+        if detached_inv then
+            XBowsQuiver:udate_or_create_hud(user, detached_inv:get_list('main'), found_arrow_stack_idx)
+
+            if detached_inv:is_empty('main') then
+                XBowsQuiver:show_3d_quiver(user, { is_empty = true })
+            else
+                XBowsQuiver:show_3d_quiver(user)
+            end
         end
     else
         local inv = user:get_inventory() --[[@as InvRef]]
@@ -806,23 +1058,36 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
     local _tool_capabilities = x_bows_registered_arrow_def.custom.tool_capabilities
     local quiver_xbows_def = x_bows_registered_quiver_def
 
+    local bow_charge_time = x_bows_registered_bow_charged_def.custom.charge_time
+        or (_tool_capabilities.full_punch_interval * (x_bows_registered_bow_charged_def.custom.charge_multiplier or 1.0))
+
+    local eff_tool_capabilities = _tool_capabilities
+    if bow_charge_time ~= _tool_capabilities.full_punch_interval then
+        eff_tool_capabilities = table.copy(_tool_capabilities)
+        eff_tool_capabilities.full_punch_interval = bow_charge_time
+    end
+
     ---X Enchanting
     local x_enchanting = core.deserialize(meta:get_string('x_enchanting')) or {}
+
+    local is_creative_user = self:is_creative(user:get_player_name())
 
     ---@type EnityStaticDataAttrDef
     local staticdata = {
         _arrow_name = arrow_name,
         _bow_name = bow_name,
         _user_name = user:get_player_name(),
+        _player_look_dir = user:get_look_dir(),
         _is_critical_hit = false,
-        _tool_capabilities = _tool_capabilities,
+        _is_creative = is_creative_user,
+        _tool_capabilities = eff_tool_capabilities,
         _tflp = tflp,
         _add_damage = 0,
         _x_enchanting = x_enchanting
     }
 
-    ---crits, only on full punch interval
-    if crit_chance and crit_chance > 1 and tflp >= _tool_capabilities.full_punch_interval then
+    ---crits, only on full charge interval
+    if crit_chance and crit_chance > 1 and tflp >= bow_charge_time then
         if math.random(1, crit_chance) == 1 then
             staticdata._is_critical_hit = true
         end
@@ -846,19 +1111,52 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
 
     -- remove arrow meta to prevent multiple shots while waiting for async `after`
     meta:set_string('arrow_itemstack_string', '')
+    meta:set_string('time_load', '')
+
+    ---stop previous charged sound/transition jobs
+    local player_name = user:get_player_name()
+    if self.charge_sound_after_job[player_name] then
+        for _, v in pairs(self.charge_sound_after_job[player_name]) do
+            v:cancel()
+        end
+
+        self.charge_sound_after_job[player_name] = {}
+    end
 
     ---stop punching close objects/nodes when shooting
-    core.after(0.2, function()
-        local wield_item = user:get_wielded_item()
-
-        if wield_item:get_count() > 0 and wield_item:get_name() == itemstack:get_name() then
-            local new_stack = ItemStack(mergeTables(itemstack:to_table(), { name = bow_name }))
-
-            XBows:set_wielditem_images(new_stack, new_stack:get_name())
-
-            user:set_wielded_item(new_stack)
+    local function revert_bow_after_shot(step)
+        local player = core.get_player_by_name(player_name)
+        if not player or not player:is_valid() then
+            return
         end
-    end)
+
+        step = (step or 0) + 1
+        local controls = player:get_player_control()
+
+        -- If player is still holding LMB/dig, wait until they release it
+        -- because charged bow has range=0 and cannot melee punch close objects/nodes.
+        -- Once released (or after fallback max timeout), safely revert to uncharged bow.
+        if controls and (controls.LMB or controls.dig) and step < 16 then
+            core.after(0.05, revert_bow_after_shot, step)
+            return
+        end
+
+        local wield_item = player:get_wielded_item()
+        local current_name = wield_item:get_name()
+
+        if wield_item:get_count() > 0
+            and (current_name == bow_name .. '_charged' or current_name == bow_name .. '_semi_charged')
+        then
+            local new_stack = ItemStack(wield_item)
+            new_stack:set_name(bow_name)
+
+            XBows:set_wielditem_images(new_stack, bow_name)
+
+            player:set_wielded_item(new_stack, true)
+        end
+    end
+
+    core.after(0.15, revert_bow_after_shot)
 
     local player_pos = user:get_pos()
     local obj = core.add_entity(
@@ -885,7 +1183,11 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
     }, true)
 
     if not self:is_creative(user:get_player_name()) then
-        itemstack:add_wear(65535 / uses)
+        local final_uses = uses
+        if x_enchanting and x_enchanting.unbreaking and x_enchanting.unbreaking.value > 0 then
+            final_uses = uses + (uses * (x_enchanting.unbreaking.value / 100.0))
+        end
+        itemstack:add_wear(65535 / final_uses)
     end
 
     if itemstack:get_count() == 0 then
@@ -916,19 +1218,35 @@ end
 ---Get particle effect from registered spawners table
 ---@param self XBows
 ---@param name string
----@param pos Vector
+---@param pos Vector|nil
+---@param attached ObjectRef|nil
 ---@return number|boolean
-function XBows.get_particle_effect_for_arrow(self, name, pos)
-    local def = self.registered_particle_spawners[name]
+function XBows.get_particle_effect_for_arrow(self, name, pos, attached)
+    local orig_def = self.registered_particle_spawners[name]
 
-    if not def then
+    if not orig_def then
         core.log('warning', 'Particle effect "' .. name .. '" is not registered.')
         return false
     end
 
+    local def = table.copy(orig_def)
     def.custom = def.custom or {}
-    def.minpos = def.custom.minpos and vector.add(pos, def.custom.minpos) or pos
-    def.maxpos = def.custom.maxpos and vector.add(pos, def.custom.maxpos) or pos
+
+    if attached then
+        def.attached = attached
+        def.time = 0
+        def.amount = orig_def.amount or 12
+    else
+        pos = pos or vector.new(0, 0, 0)
+        def.minpos = def.custom.minpos and vector.add(pos, def.custom.minpos) or pos
+        def.maxpos = def.custom.maxpos and vector.add(pos, def.custom.maxpos) or pos
+        if def.pos and type(def.pos) == 'table' and def.pos.min and def.pos.max then
+            def.pos = {
+                min = vector.add(pos, def.pos.min),
+                max = vector.add(pos, def.pos.max)
+            }
+        end
+    end
 
     return core.add_particlespawner(def--[[@as ParticlespawnerDef]] )
 end
@@ -1709,11 +2027,10 @@ end
 --- QUIVER API
 ----
 
----Close one or all open quivers in players inventory
+---Ensures a quiver stack has a unique quiver_id, generating one if missing.
 ---@param self XBowsQuiver
----@param player ObjectRef
----@param quiver_id? string If `nil` then all open quivers will be closed
----@return nil
+---@param stack ItemStack
+---@return string The quiver_id
 function XBowsQuiver.get_or_init_quiver_id(self, stack)
     if not stack or stack:is_empty() then
         return ''
