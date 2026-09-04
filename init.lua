@@ -1,6 +1,6 @@
 --[[
     X Bows. Adds bow and arrows with API.
-    Copyright (C) 2025 SaKeL
+    Copyright (C) 2026 SaKeL
 
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
@@ -43,15 +43,15 @@ core.register_on_joinplayer(function(player)
     local inv_arrow = player:get_inventory() --[[@as InvRef]]
     local player_meta = player:get_meta()
     local x_bows_show_hud_overlay = player_meta:get_string('x_bows_show_hud_overlay')
-    local x_bows_show_damage_numbers_player = player_meta:get_string('x_bows_show_damage_numbers_player')
+    local x_bows_show_damage_numbers = player_meta:get_string('x_bows_show_damage_numbers')
 
-    -- set dafault values
+    -- set default values
     if x_bows_show_hud_overlay == '' then
         player_meta:set_string('x_bows_show_hud_overlay', 'true')
     end
 
-    if x_bows_show_damage_numbers_player == '' then
-        player_meta:set_string('x_bows_show_damage_numbers_player', 'false')
+    if x_bows_show_damage_numbers == '' then
+        player_meta:set_string('x_bows_show_damage_numbers', 'false')
     end
 
     if XBows.settings.x_bows_show_3d_quiver and XBows.player_api then
@@ -71,24 +71,7 @@ core.register_on_joinplayer(function(player)
     local quiver_stack = player:get_inventory():get_stack('x_bows:quiver_inv', 1)
 
     if quiver_stack and not quiver_stack:is_empty() then
-        local st_meta = quiver_stack:get_meta()
-        local quiver_id = st_meta:get_string('quiver_id')
-
-        ---create detached inventory
-        local detached_inv = XBowsQuiver:get_or_create_detached_inv(
-            quiver_id,
-            player:get_player_name(),
-            st_meta:get_string('quiver_items')
-        )
-
-        ---set model textures
-        if detached_inv:is_empty('main') then
-            XBowsQuiver.quiver_empty_state[player:get_player_name()] = false
-            XBowsQuiver:show_3d_quiver(player, { is_empty = true })
-        else
-            XBowsQuiver.quiver_empty_state[player:get_player_name()] = true
-            XBowsQuiver:show_3d_quiver(player)
-        end
+        XBowsQuiver:init_quiver_in_slot(player, player:get_inventory(), 'x_bows:quiver_inv', 1)
     else
         ---set model textures
         XBowsQuiver:hide_3d_quiver(player)
@@ -98,9 +81,9 @@ core.register_on_joinplayer(function(player)
     XBowsQuiver:close_quiver(player)
 end)
 
-core.register_on_leaveplayer(function(player)
-    XBows.player_bow_sneak[player:get_player_name()] = nil
-end)
+core.register_on_leaveplayer(XBows.on_leaveplayer)
+core.register_on_dieplayer(XBows.on_dieplayer)
+core.register_on_punchplayer(XBows.on_punchplayer)
 
 if XBows.settings.x_bows_show_3d_quiver and XBows.player_api then
     local model_name = 'x_bows_character.b3d'

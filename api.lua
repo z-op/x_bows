@@ -1278,21 +1278,6 @@ end
 --- ENTITY API
 ----
 
----Gets total armor level from 3d armor
----@param player ObjectRef
----@return integer
-local function get_3d_armor_armor(player)
-    local armor_total = 0
-
-    if not player:is_player() or not core.get_modpath('3d_armor') or not armor.def[player:get_player_name()] then
-        return armor_total
-    end
-
-    armor_total = armor.def[player:get_player_name()].level
-
-    return armor_total
-end
-
 ---Limits number `x` between `min` and `max` values
 ---@param x integer
 ---@param min integer
@@ -1300,6 +1285,48 @@ end
 ---@return integer
 local function limit(x, min, max)
     return math.min(math.max(x, min), max)
+end
+
+---Calculates physical knockback velocity for arrow hits
+---@param direction_or_self table Direction vector (or self if called with method syntax)
+---@param is_critical_or_dir boolean|table Whether the hit is critical (or direction)
+---@param punch_enchantment_or_crit number|boolean|nil Value of Punch enchantment (or is_critical)
+---@param punch_enchantment number|nil Value of Punch enchantment
+---@return table Vector velocity
+function XBows.calculate_knockback_velocity(direction_or_self, is_critical_or_dir, punch_enchantment_or_crit, punch_enchantment)
+    local dir, is_crit, punch_val
+    if type(direction_or_self) == 'table' and direction_or_self.registered_bows then
+        dir = is_critical_or_dir
+        is_crit = punch_enchantment_or_crit
+        punch_val = punch_enchantment
+    else
+        dir = direction_or_self
+        is_crit = is_critical_or_dir
+        punch_val = punch_enchantment_or_crit
+    end
+
+    local norm_dir = dir and vector.copy(dir) or vector.new(0, 0, 1)
+    norm_dir.y = 0
+    if vector.length(norm_dir) > 0.001 then
+        norm_dir = vector.normalize(norm_dir)
+    else
+        norm_dir = vector.new(0, 0, 1)
+    end
+
+    local horizontal_force = is_crit and 9.5 or 7.0
+    local vertical_lift = is_crit and 4.2 or 3.6
+
+    if punch_val and punch_val > 0 then
+        local punch_mult = 1.0 + (punch_val / 100.0)
+        horizontal_force = horizontal_force * punch_mult
+        vertical_lift = math.min(7.0, vertical_lift * math.sqrt(punch_mult))
+    end
+
+    return vector.new(
+        norm_dir.x * horizontal_force,
+        vertical_lift,
+        norm_dir.z * horizontal_force
+    )
 end
 
 ---Function receive a "luaentity" table as `self`. Called when the object is instantiated.
@@ -1324,6 +1351,9 @@ function XBowsEntityDef.on_activate(self, selfObj, staticdata, dtime_s)
         type = '',
         pos = nil
     }
+    selfObj._is_arrow = true
+    selfObj._trail_spawner_id = nil
+    selfObj._bubble_spawner_id = nil
     selfObj._has_particles = false
     selfObj._lifetimer = 60
     selfObj._nodechecktimer = 0.5
@@ -1368,11 +1398,13 @@ function XBowsEntityDef.on_activate(self, selfObj, staticdata, dtime_s)
     selfObj._x_enchanting = _staticdata._x_enchanting or {}
 
     ---acceleration
-    selfObj._player_look_dir = selfObj._user:get_look_dir()
+    selfObj._player_look_dir = _staticdata._player_look_dir
+        or (selfObj._user and selfObj._user:is_valid() and selfObj._user:get_look_dir())
+        or vector.new(0, 0, 1)
 
-    selfObj._acc_x = selfObj._player_look_dir.x
-    selfObj._acc_y = gravity
-    selfObj._acc_z = selfObj._player_look_dir.z
+    selfObj._acc_x = 0
+    selfObj._acc_y = gravity or self.arrow_gravity or -19.62
+    selfObj._acc_z = 0
 
     if acc_x_min and acc_x_max then
         selfObj._acc_x = math.random(acc_x_min, acc_x_max)
@@ -1386,16 +1418,14 @@ function XBowsEntityDef.on_activate(self, selfObj, staticdata, dtime_s)
         selfObj._acc_z = math.random(acc_z_min, acc_z_max)
     end
 
-    ---strength
-    local strength_multiplier = selfObj._tflp
+    ---strength (quadratic charge easing curve: (progress^2 + 2*progress) / 3)
+    local full_interval = (selfObj._tool_capabilities and selfObj._tool_capabilities.full_punch_interval) or 1.0
+    local charge_progress = math.min(1.0, math.max(0.05, (selfObj._tflp or full_interval) / full_interval))
+    local strength_multiplier = (charge_progress * charge_progress + 2.0 * charge_progress) / 3.0
 
-    if strength_multiplier > selfObj._tool_capabilities.full_punch_interval then
-        strength_multiplier = 1
-
-        ---faster arrow, only on full punch interval
-        if selfObj._faster_arrows_multiplier then
-            strength_multiplier = strength_multiplier + (strength_multiplier / selfObj._faster_arrows_multiplier)
-        end
+    ---faster arrow, only on full punch interval
+    if charge_progress >= 1.0 and selfObj._faster_arrows_multiplier then
+        strength_multiplier = strength_multiplier + (strength_multiplier / selfObj._faster_arrows_multiplier)
     end
 
     if bow_strength_max and bow_strength_min then
@@ -1403,6 +1433,8 @@ function XBowsEntityDef.on_activate(self, selfObj, staticdata, dtime_s)
     end
 
     selfObj._strength = bow_strength * strength_multiplier
+    selfObj._charge_ratio = charge_progress
+    selfObj._charge_curve = strength_multiplier
 
     ---rotation factor
     local x_bows_registered_entity_def = self.registered_entities[selfObj.name]
@@ -1433,23 +1465,131 @@ function XBowsEntityDef.on_activate(self, selfObj, staticdata, dtime_s)
     end
 end
 
+---Calculate directional node impact shrapnel velocity based on surface normal (Newton's 3rd law recoil)
+---@param normal Vector
+---@return Vector, Vector
+local function get_shrapnel_velocity(normal)
+    local tangent = 1.6
+
+    -- Floor: blast upward and outward
+    if normal.y > 0.5 then
+        return vector.new(-tangent, 1.8, -tangent), vector.new(tangent, 4.0, tangent)
+    -- Ceiling: blast downward and outward
+    elseif normal.y < -0.5 then
+        return vector.new(-tangent, -3.5, -tangent), vector.new(tangent, -1.2, tangent)
+    end
+
+    -- Vertical wall: blast horizontally outward along surface normal with slight upward kick
+    local min_x = normal.x > 0.3 and 1.2 or (normal.x < -0.3 and -3.5 or -tangent)
+    local max_x = normal.x > 0.3 and 3.5 or (normal.x < -0.3 and -1.2 or tangent)
+    local min_z = normal.z > 0.3 and 1.2 or (normal.z < -0.3 and -3.5 or -tangent)
+    local max_z = normal.z > 0.3 and 3.5 or (normal.z < -0.3 and -1.2 or tangent)
+
+    return vector.new(min_x, 0.4, min_z), vector.new(max_x, 2.5, max_z)
+end
+
+---Check if an object is a valid, hittable player or entity (matches x_obsidianmese improvements)
+---@param object ObjectRef|nil
+---@param shooter_name string|nil
+---@return boolean
+function XBows.is_valid_player_or_entity(self, object, shooter_name)
+    if not object or (object.is_valid and not object:is_valid()) then
+        return false
+    end
+
+    if object:is_player() then
+        if object:get_hp() <= 0 then
+            return false
+        end
+        if shooter_name and object:get_player_name() == shooter_name then
+            return false
+        end
+        return true
+    end
+
+    local luaentity = object:get_luaentity()
+    if not luaentity then
+        return false
+    end
+
+    -- Do not hit dropped items or other arrow projectiles
+    local name = luaentity.name or ''
+    if name == '__builtin:item' or name:find('^x_bows:') or luaentity._is_arrow then
+        return false
+    end
+
+    -- Check for health, hp, fleshy armor group, or mob classification (Creatura, CMI, Mobs Redo, physical)
+    local armor_groups = object:get_armor_groups() or {}
+    local ent_armor = luaentity.armor_groups or {}
+    local fleshy = (armor_groups.fleshy or 0) > 0 or (ent_armor.fleshy or 0) > 0
+
+    if luaentity.physical
+        or object:get_properties().physical
+        or luaentity._creatura_mob
+        or luaentity._cmi_is_mob
+        or luaentity.health
+        or luaentity.hp
+        or fleshy
+    then
+        return true
+    end
+
+    return false
+end
+
+---Clean up entity runtime resources (e.g. attached particle spawners)
+---@param selfObj EnityCustomAttrDef
+function XBowsEntityDef.cleanup(selfObj)
+    if selfObj._trail_spawner_id then
+        core.delete_particlespawner(selfObj._trail_spawner_id)
+        selfObj._trail_spawner_id = nil
+    end
+    if selfObj._bubble_spawner_id then
+        core.delete_particlespawner(selfObj._bubble_spawner_id)
+        selfObj._bubble_spawner_id = nil
+    end
+end
+
+---Function receive a "luaentity" table as `self`. Called when the object is deactivated.
+---@param self XBows
+---@param selfObj EnityCustomAttrDef
+---@param removal boolean True if object is being removed, false if mapblock is unloaded
+---@return nil
+function XBowsEntityDef.on_deactivate(self, selfObj, removal)
+    XBowsEntityDef.cleanup(selfObj)
+
+    -- In multiplayer: if mapblock unloads while arrow is still flying in mid-air,
+    -- remove it so it does not freeze as a permanent ghost projectile at chunk borders
+    if not removal and not selfObj._attached then
+        selfObj.object:remove()
+    end
+end
+
 ---Function receive a "luaentity" table as `self`. Called when the object dies.
 ---@param self XBows
 ---@param selfObj EnityCustomAttrDef
 ---@param killer ObjectRef|nil
 ---@return nil
 function XBowsEntityDef.on_death(self, selfObj, killer)
-    if not selfObj._old_pos then
-        selfObj.object:remove()
+    XBowsEntityDef.cleanup(selfObj)
+
+    -- Prevent duplicate drops if called multiple times
+    if selfObj._dropped then
+        return
+    end
+    selfObj._dropped = true
+
+    -- Creative mode or Infinity enchantment - arrows cannot be retrieved
+    if selfObj._is_creative
+        or (selfObj._x_enchanting and selfObj._x_enchanting.infinity and selfObj._x_enchanting.infinity.value > 0)
+    then
         return
     end
 
-    -- Infinity enchantment - arrows cannot be retrieved
-    if selfObj._x_enchanting.infinity and selfObj._x_enchanting.infinity.value > 0 then
-        return
+    local drop_pos = (selfObj.object and (not selfObj.object.is_valid or selfObj.object:is_valid()) and selfObj.object:get_pos()) or selfObj._old_pos
+    if drop_pos then
+        core.item_drop(ItemStack(selfObj._arrow_name), nil, vector.round(drop_pos))
     end
-
-    core.item_drop(ItemStack(selfObj._arrow_name), nil, vector.round(selfObj._old_pos))
 end
 
 --- Function receive a "luaentity" table as `self`. Called on every server tick, after movement and collision processing.
@@ -1461,27 +1601,93 @@ end
 function XBowsEntityDef.on_step(self, selfObj, dtime)
     selfObj._step_count = selfObj._step_count + 1
 
+    -- 1. Initialize velocity, acceleration, yaw, and particle trail on step 1
     if selfObj._step_count == 1 then
-        ---initialize
-        ---this has to be done here for raycast to kick-in asap
         selfObj.object:set_velocity(vector.multiply(selfObj._player_look_dir, selfObj._strength))
         selfObj.object:set_acceleration({ x = selfObj._acc_x, y = selfObj._acc_y, z = selfObj._acc_z })
         selfObj.object:set_yaw(core.dir_to_yaw(selfObj._player_look_dir))
+
+        -- Attached particle trail: spawned once at flight start, deleted on impact/water
+        -- (Matches x_obsidianmese attached projectile trail to avoid per-tick packet spam)
+        if not selfObj._trail_spawner_id and not selfObj._in_liquid then
+            local p_name
+            if selfObj._tflp >= selfObj._tool_capabilities.full_punch_interval then
+                if selfObj._is_critical_hit then
+                    p_name = selfObj._arrow_particle_effect_crit
+                elseif selfObj._faster_arrows_multiplier then
+                    p_name = selfObj._arrow_particle_effect_fast
+                else
+                    p_name = selfObj._arrow_particle_effect
+                end
+            end
+            if p_name then
+                selfObj._trail_spawner_id = self:get_particle_effect_for_arrow(p_name, nil, selfObj.object)
+            end
+        end
     end
 
+    -- 2. Attached arrow processing (EARLY RETURN: Zero raycasts or physics overhead when stuck)
+    if selfObj._attached then
+        selfObj._lifetimer = selfObj._lifetimer - dtime
+        if selfObj._lifetimer <= 0 then
+            XBowsEntityDef.cleanup(selfObj)
+            selfObj.object:remove()
+            return
+        end
+
+        -- Check if attached to node and node was dug
+        if selfObj._attached_to.type == 'node' then
+            selfObj._nodechecktimer = selfObj._nodechecktimer - dtime
+            if selfObj._nodechecktimer <= 0 then
+                selfObj._nodechecktimer = 0.5
+                local node = core.get_node_or_nil(selfObj._attached_to.pos)
+                if not node or node.name == 'air' then
+                    -- Node was dug: detach and let arrow drop by gravity
+                    selfObj._attached = false
+                    selfObj._attached_to.type = ''
+                    selfObj._attached_to.pos = nil
+                    selfObj._old_pos = selfObj.object:get_pos()
+                    selfObj.object:set_velocity({ x = 0, y = -3, z = 0 })
+                    selfObj.object:set_acceleration({ x = 0, y = -9.81, z = 0 })
+                    selfObj.object:set_properties({ collisionbox = { 0, 0, 0, 0, 0, 0 } })
+                    return
+                end
+            end
+        elseif selfObj._attached_to.type == 'object' then
+            -- Remove arrow if parent entity died or despawned
+            if not selfObj.object:get_attach() then
+                XBowsEntityDef.cleanup(selfObj)
+                selfObj.object:remove()
+                return
+            end
+        end
+
+        return
+    end
+
+    -- 3. In-flight position and lifetime checks
     local pos = selfObj.object:get_pos()
-    selfObj._old_pos = selfObj._old_pos or pos
-    local ray = core.raycast(selfObj._old_pos, pos, true, true)
-    local pointed_thing = ray:next()
+    if not pos then
+        XBowsEntityDef.cleanup(selfObj)
+        selfObj.object:remove()
+        return
+    end
 
     selfObj._lifetimer = selfObj._lifetimer - dtime
-    selfObj._nodechecktimer = selfObj._nodechecktimer - dtime
+    if selfObj._lifetimer <= 0 then
+        XBowsEntityDef.cleanup(selfObj)
+        selfObj.object:remove()
+        return
+    end
 
-    -- adjust pitch when flying
-    if not selfObj._attached then
-        local velocity = selfObj.object:get_velocity()
+    selfObj._old_pos = selfObj._old_pos or pos
+
+    -- 4. In-flight pitch adjustment
+    local velocity = selfObj.object:get_velocity()
+    if velocity then
         local v_rotation = selfObj.object:get_rotation()
-        local pitch = math.atan2(velocity.y, math.sqrt(velocity.x ^ 2 + velocity.z ^ 2))
+        local horiz = math.sqrt(velocity.x ^ 2 + velocity.z ^ 2)
+        local pitch = math.atan2(velocity.y, horiz)
 
         selfObj.object:set_rotation({
             x = pitch,
@@ -1490,73 +1696,19 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
         })
     end
 
-    -- remove attached arrows after lifetime
-    if selfObj._lifetimer <= 0 then
-        selfObj.object:remove()
-        return
-    end
-
-    -- add particles only when not attached
-    if not selfObj._attached and not selfObj._in_liquid then
-        selfObj._has_particles = true
-
-        if selfObj._tflp >= selfObj._tool_capabilities.full_punch_interval then
-            if selfObj._is_critical_hit then
-                self:get_particle_effect_for_arrow(selfObj._arrow_particle_effect_crit, selfObj._old_pos)
-            elseif selfObj._faster_arrows_multiplier then
-                self:get_particle_effect_for_arrow(selfObj._arrow_particle_effect_fast, selfObj._old_pos)
-            else
-                self:get_particle_effect_for_arrow(selfObj._arrow_particle_effect, selfObj._old_pos)
-            end
-        end
-    end
-
-    -- remove attached arrows after object dies
-    if not selfObj.object:get_attach() and selfObj._attached_to.type == 'object' then
-        selfObj.object:remove()
-        return
-    end
-
-    -- arrow falls down when not attached to node any more
-    if selfObj._attached_to.type == 'node' and selfObj._attached and selfObj._nodechecktimer <= 0 then
-        local node = core.get_node(selfObj._attached_to.pos)
-        selfObj._nodechecktimer = 0.5
-
-        if not node then
-            return
-        end
-
-        if node.name == 'air' then
-            selfObj.object:set_velocity({ x = 0, y = -3, z = 0 })
-            selfObj.object:set_acceleration({ x = 0, y = -3, z = 0 })
-            -- reset values
-            selfObj._attached = false
-            selfObj._attached_to.type = ''
-            selfObj._attached_to.pos = nil
-            selfObj.object:set_properties({ collisionbox = { 0, 0, 0, 0, 0, 0 } })
-
-            return
-        end
-    end
-
-    while pointed_thing do
-        local ip_pos = pointed_thing.intersection_point
-        local in_pos = pointed_thing.intersection_normal
-        selfObj.pointed_thing = pointed_thing
-
-        if not selfObj._attached then
-            for _, object in ipairs(core.get_objects_inside_radius(selfObj.object:get_pos(), 5)) do
-                if object:is_player()
-                    and object:get_hp() > 0
-                    and object:get_player_name() ~= selfObj._user:get_player_name()
-                    and not selfObj._flyby_sound_played[object:get_player_name()]
-                then
-                    selfObj._flyby_sound_played[object:get_player_name()] = true
-
-                    local p1 = selfObj.object:get_pos()
-                    local p2 = object:get_pos()
-                    local distance = math.round(vector.distance(p1, p2))
-                    local gain = 1 / distance
+    -- 5. Flyby sound for near misses (runs in open air outside collision loop, throttled to every 2 steps)
+    if selfObj._step_count % 2 == 0 then
+        for _, object in ipairs(core.get_objects_inside_radius(pos, 5)) do
+            if object:is_player()
+                and object:get_hp() > 0
+                and object:get_player_name() ~= selfObj._user_name
+                and not selfObj._flyby_sound_played[object:get_player_name()]
+            then
+                selfObj._flyby_sound_played[object:get_player_name()] = true
+                local p2 = object:get_pos()
+                if p2 then
+                    local distance = math.max(1, math.round(vector.distance(pos, p2)))
+                    local gain = math.min(1.0, 1.0 / distance)
 
                     core.sound_play({
                         name = 'x_bows_arrow_flyby',
@@ -1568,378 +1720,514 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                 end
             end
         end
+    end
+
+    -- 6. Raycast Collision Detection (using clean for pt in ray iterator)
+    local ray = core.raycast(selfObj._old_pos, pos, true, true)
+    local hit = false
+    local in_liquid = false
+
+    for pointed_thing in ray do
+        local ip_pos = pointed_thing.intersection_point or pos
+        selfObj.pointed_thing = pointed_thing
 
         if pointed_thing.type == 'object'
-            and pointed_thing.ref ~= selfObj.object
-            and pointed_thing.ref:get_hp() > 0
-            and (
-                (
-                    pointed_thing.ref:is_player()
-                    and pointed_thing.ref:get_player_name() ~= selfObj._user:get_player_name()
-                )
-                or (
-                    pointed_thing.ref:get_luaentity()
-                    and (
-                        pointed_thing.ref:get_luaentity().physical
-                        or pointed_thing.ref:get_properties().physical
-                    )
-                    and pointed_thing.ref:get_luaentity().name ~= '__builtin:item'
-                )
-            )
-            and selfObj.object:get_attach() == nil
-            and not selfObj._attached
+            and self:is_valid_player_or_entity(pointed_thing.ref, selfObj._user_name)
         then
-            if pointed_thing.ref:is_player() then
-                core.sound_play('x_bows_arrow_successful_hit', {
-                    to_player = selfObj._user:get_player_name(),
-                    gain = 0.3
-                })
-            else
-                core.sound_play({
-                    name = selfObj._sound_hit,
-                    gain = 0.6
-                }, {
-                    to_player = selfObj._user:get_player_name(),
-                    pitch = math.random(7, 13) / 10
-                }, true)
+            -- Stop attached particle trails (air trail & bubble trail)
+            XBowsEntityDef.cleanup(selfObj)
+
+            -- Shooter feedback sound
+            if selfObj._user_name then
+                if pointed_thing.ref:is_player() then
+                    core.sound_play('x_bows_arrow_successful_hit', {
+                        to_player = selfObj._user_name,
+                        gain = 0.3
+                    })
+                else
+                    core.sound_play({
+                        name = selfObj._sound_hit,
+                        gain = 0.6
+                    }, {
+                        to_player = selfObj._user_name,
+                        pitch = math.random(7, 13) / 10
+                    }, true)
+                end
             end
 
             selfObj.object:set_velocity({ x = 0, y = 0, z = 0 })
             selfObj.object:set_acceleration({ x = 0, y = 0, z = 0 })
 
-            -- calculate damage
-            local target_armor_groups = pointed_thing.ref:get_armor_groups()
-            local _damage = 0
+            -- Calculate damage
+            local full_punch_interval = selfObj._tool_capabilities.full_punch_interval or 1.0
+            local tflp = selfObj._tflp or full_punch_interval
+            local charge_ratio = limit(tflp / full_punch_interval, 0.0, 1.0)
+            local charge_curve = selfObj._charge_curve or ((charge_ratio * charge_ratio + 2.0 * charge_ratio) / 3.0)
+            local base_arrow_damage = (selfObj._tool_capabilities.damage_groups and selfObj._tool_capabilities.damage_groups.fleshy) or 2
+            local base_damage = base_arrow_damage * charge_curve
 
-            if selfObj._add_damage then
-                -- add damage from quiver
-                _damage = _damage + selfObj._add_damage
+            if selfObj._add_damage and selfObj._add_damage > 0 then
+                base_damage = base_damage + selfObj._add_damage
             end
 
-            if selfObj._x_enchanting.power then
-                -- add damage from enchantment
-                _damage = _damage + _damage * (selfObj._x_enchanting.power.value / 100)
+            if selfObj._x_enchanting.power and selfObj._x_enchanting.power.value > 0 then
+                base_damage = base_damage * (1.0 + (selfObj._x_enchanting.power.value / 100.0))
             end
 
-            for group, base_damage in pairs(selfObj._tool_capabilities.damage_groups) do
-                _damage = _damage
-                    + base_damage
-                    * limit(selfObj._tflp / selfObj._tool_capabilities.full_punch_interval, 0.0, 1.0)
-                    * ((target_armor_groups[group] or 0) + get_3d_armor_armor(pointed_thing.ref)) / 100.0
-            end
-
-            -- crits
             if selfObj._is_critical_hit then
-                _damage = _damage * 2
+                base_damage = base_damage * 2
             end
 
-            -- knockback
-            local dir = vector.normalize(vector.subtract(selfObj._shot_from_pos, ip_pos))
-            local distance = vector.distance(selfObj._shot_from_pos, ip_pos)
-            local knockback = core.calculate_knockback(
+            -- Armor mitigation and inverse scaling (matches x_obsidianmese)
+            local is_player = pointed_thing.ref:is_player()
+            local target_armor_groups = pointed_thing.ref:get_armor_groups() or {}
+            local ent = not is_player and pointed_thing.ref:get_luaentity()
+            if ent and ent.armor_groups then
+                for k, v in pairs(ent.armor_groups) do
+                    if target_armor_groups[k] == nil then
+                        target_armor_groups[k] = v
+                    end
+                end
+            end
+
+            local is_immortal = is_player
+                and ((target_armor_groups.immortal or 0) > 0)
+                or ((target_armor_groups.fleshy or 0) == 0 and (target_armor_groups.immortal or 0) > 0)
+
+            local punch_fleshy = 0
+            local desired_damage = 0
+
+            if not is_immortal and base_damage > 0 then
+                local fleshy_group = target_armor_groups.fleshy or 100
+                local mitigation = math.max(0.25, math.min(1.0, fleshy_group / 100.0))
+                desired_damage = math.max(1, math.floor(base_damage * mitigation + 0.5))
+
+                if fleshy_group > 0 and fleshy_group < 100 then
+                    punch_fleshy = math.ceil(desired_damage * (100.0 / fleshy_group))
+                else
+                    punch_fleshy = desired_damage
+                end
+            end
+
+            -- Flight trajectory for knockback and local attachment orientation
+            local flight_dir
+            if selfObj._shot_from_pos and ip_pos and vector.distance(selfObj._shot_from_pos, ip_pos) > 0.001 then
+                flight_dir = vector.direction(selfObj._shot_from_pos, ip_pos)
+            else
+                local vel = selfObj.object:get_velocity()
+                flight_dir = (vel and vector.length(vel) > 0.001) and vector.normalize(vel) or vector.new(0, 0, 1)
+            end
+
+            -- Knockback calculation
+            local distance = selfObj._shot_from_pos and ip_pos and vector.distance(selfObj._shot_from_pos, ip_pos) or 0
+            local old_calculate_knockback = core.calculate_knockback
+            local knockback = old_calculate_knockback(
                 pointed_thing.ref,
                 selfObj.object,
-                selfObj._tflp,
+                full_punch_interval,
                 {
-                    full_punch_interval = selfObj._tool_capabilities.full_punch_interval,
-                    damage_groups = { fleshy = _damage },
+                    full_punch_interval = full_punch_interval,
+                    damage_groups = { fleshy = desired_damage },
                 },
-                dir,
+                flight_dir,
                 distance,
-                _damage
+                desired_damage
             )
 
-            if selfObj._x_enchanting.punch then
-                -- add knockback from enchantment
-                -- the `punch.value` multiplier is too strong so divide it by half
-                knockback = knockback * (selfObj._x_enchanting.punch.value / 2)
+            local shooter = (selfObj._user_name and core.get_player_by_name(selfObj._user_name))
+                or (selfObj._user and selfObj._user:is_valid() and selfObj._user:is_player() and selfObj._user)
+                or selfObj.object
 
-                pointed_thing.ref:add_velocity({
-                    x = dir.x * knockback * -1,
-                    y = 7,
-                    z = dir.z * knockback * -1
-                })
+            local shooter_is_player = shooter and shooter:is_player()
+            local is_pvp = is_player and shooter_is_player and (shooter:get_player_name() ~= pointed_thing.ref:get_player_name())
+            local pvp_blocked = is_pvp and not XBows.pvp
+
+            if pvp_blocked then
+                desired_damage = 0
+                punch_fleshy = 0
+            end
+
+            if is_player then
+                if not pvp_blocked then
+                    -- For players: use add_velocity with punch knockback=0 to avoid engine C++ double-knockback jitter
+                    local punch_val = selfObj._x_enchanting.punch and selfObj._x_enchanting.punch.value
+                    local knockback_vel = XBows.calculate_knockback_velocity(flight_dir, selfObj._is_critical_hit, punch_val)
+                    pointed_thing.ref:add_velocity(knockback_vel)
+                end
             else
+                -- For mobs/entities: apply velocity and pass knockback into damage_groups so mobs_redo / mobkit
+                -- receive their intended knockback impulse and properly trigger their runaway flee behavior
+                local mob_kb = knockback
+                local punch_val = selfObj._x_enchanting.punch and selfObj._x_enchanting.punch.value
+                if punch_val and punch_val > 0 then
+                    mob_kb = mob_kb * (1.0 + (punch_val / 100.0))
+                end
                 pointed_thing.ref:add_velocity({
-                    x = dir.x * knockback * -1,
+                    x = flight_dir.x * mob_kb,
                     y = 5,
-                    z = dir.z * knockback * -1
+                    z = flight_dir.z * mob_kb
                 })
             end
 
             pointed_thing.ref:punch(
-                selfObj._user,
-                selfObj._tflp,
+                shooter,
+                full_punch_interval,
                 {
-                    full_punch_interval = selfObj._tool_capabilities.full_punch_interval,
-                    damage_groups = { fleshy = _damage, knockback = knockback }
+                    full_punch_interval = full_punch_interval,
+                    damage_groups = { fleshy = punch_fleshy, knockback = is_player and 0 or knockback }
                 },
-                {
-                    x = dir.x * -1,
-                    y = -7,
-                    z = dir.z * -1
-                }
+                flight_dir
             )
 
-            selfObj._caused_damage = _damage
+            selfObj._caused_damage = desired_damage
             selfObj._caused_knockback = knockback
 
-            XBows:show_damage_numbers(selfObj.object:get_pos(), _damage, selfObj._is_critical_hit, selfObj._user)
+            if desired_damage > 0 then
+                XBows:show_damage_numbers(selfObj.object:get_pos(), desired_damage, selfObj._is_critical_hit, shooter)
+            end
 
-            -- already dead (entity)
+            -- If target died or was removed from this hit, remove arrow immediately
+            if not pointed_thing.ref or (pointed_thing.ref.is_valid and not pointed_thing.ref:is_valid()) then
+                selfObj.object:remove()
+                return
+            end
             if not pointed_thing.ref:get_luaentity() and not pointed_thing.ref:is_player() then
                 selfObj.object:remove()
                 return
             end
-
-            -- already dead (player)
             if pointed_thing.ref:get_hp() <= 0 then
                 selfObj.object:remove()
                 return
             end
 
-            -- attach arrow prepare
-            local rotation = { x = 0, y = 0, z = 0 }
-
-            if in_pos.x == 1 then
-                -- x = 0
-                -- y = -90
-                -- z = 0
-                rotation.x = math.random(-10, 10)
-                rotation.y = math.random(-100, -80)
-                rotation.z = math.random(-10, 10)
-            elseif in_pos.x == -1 then
-                -- x = 0
-                -- y = 90
-                -- z = 0
-                rotation.x = math.random(-10, 10)
-                rotation.y = math.random(80, 100)
-                rotation.z = math.random(-10, 10)
-            elseif in_pos.y == 1 then
-                -- x = -90
-                -- y = 0
-                -- z = -180
-                rotation.x = math.random(-100, -80)
-                rotation.y = math.random(-10, 10)
-                rotation.z = math.random(-190, -170)
-            elseif in_pos.y == -1 then
-                -- x = 90
-                -- y = 0
-                -- z = 180
-                rotation.x = math.random(80, 100)
-                rotation.y = math.random(-10, 10)
-                rotation.z = math.random(170, 190)
-            elseif in_pos.z == 1 then
-                -- x = 180
-                -- y = 0
-                -- z = 180
-                rotation.x = math.random(170, 190)
-                rotation.y = math.random(-10, 10)
-                rotation.z = math.random(170, 190)
-            elseif in_pos.z == -1 then
-                -- x = -180
-                -- y = 180
-                -- z = -180
-                rotation.x = math.random(-190, -170)
-                rotation.y = math.random(170, 190)
-                rotation.z = math.random(-190, -170)
-            end
-
-            if not XBows.settings.x_bows_attach_arrows_to_entities and not pointed_thing.ref:is_player() then
+            if not XBows.settings.x_bows_attach_arrows_to_entities and not is_player then
                 selfObj.object:remove()
                 return
             end
 
-            ---normalize arrow scale when attached to scaled entity
-            ---(prevents huge arrows when attached to scaled up entity models)
-            local obj_props = selfObj.object:get_properties()
-            local obj_to_props = pointed_thing.ref:get_properties()
-            local vs = vector.divide(obj_props.visual_size, obj_to_props.visual_size)
-
-            selfObj.object:set_properties({ visual_size = vs })
-
-            -- attach arrow
-            local position = vector.subtract(
-                ip_pos,
-                pointed_thing.ref:get_pos()
-            )
-
-            if pointed_thing.ref:is_player() then
-                position = vector.multiply(position, 10)
+            -- Attach arrow to target
+            local target = pointed_thing.ref
+            local target_pos = target:get_pos()
+            if not target_pos then
+                selfObj.object:remove()
+                return
             end
+
+            local target_yaw = (is_player and target:get_look_horizontal()) or target:get_yaw() or 0
+            local cos_y = math.cos(target_yaw)
+            local sin_y = math.sin(target_yaw)
+
+            -- Hit position in target's local reference frame
+            local world_delta = vector.subtract(ip_pos, target_pos)
+            local local_x = world_delta.x * cos_y + world_delta.z * sin_y
+            local local_y = world_delta.y
+            local local_z = -world_delta.x * sin_y + world_delta.z * cos_y
+
+            -- Flight trajectory in target's local reference frame
+            local local_dir_x = flight_dir.x * cos_y + flight_dir.z * sin_y
+            local local_dir_y = flight_dir.y
+            local local_dir_z = -flight_dir.x * sin_y + flight_dir.z * cos_y
+
+            -- Offset slightly outward along flight path so dynamic mob meshes don't bury the arrow
+            local outward_offset = is_player and 0.04 or 0.20
+            local_x = local_x - (local_dir_x * outward_offset)
+            local_y = local_y - (local_dir_y * outward_offset)
+            local_z = local_z - (local_dir_z * outward_offset)
+
+            -- Irrlicht Euler convention: rot_x = -pitch, rot_y = atan2(dx, dz)
+            local horiz_len = math.sqrt(local_dir_x ^ 2 + local_dir_z ^ 2)
+            local rot_x = -math.deg(math.atan2(local_dir_y, horiz_len))
+            local rot_y = math.deg(math.atan2(local_dir_x, local_dir_z))
+
+            local rotation = {
+                x = rot_x + math.random(-3, 3),
+                y = rot_y + math.random(-3, 3),
+                z = math.random(-25, 25)
+            }
+
+            -- Universal entity scale normalization (Animalia, Creatura, etc.)
+            local obj_to_props = target:get_properties()
+            local target_vs = obj_to_props.visual_size or { x = 1, y = 1 }
+            local vs_x = (target_vs.x and target_vs.x > 0) and target_vs.x or 1
+            local vs_y = (target_vs.y and target_vs.y > 0) and target_vs.y or 1
+
+            selfObj.object:set_properties({
+                visual_size = { x = 1.0 / vs_x, y = 1.0 / vs_y }
+            })
+
+            local position = vector.new(
+                (local_x * 10) / vs_x,
+                (local_y * 10) / vs_y,
+                (local_z * 10) / vs_x
+            )
 
             ---`after` here prevents visual glitch when the arrow still shows as huge for a split second
             ---before the new calculated scale is applied
             core.after(0, function()
-                selfObj.object:set_attach(
-                    pointed_thing.ref,
-                    '',
-                    position,
-                    rotation,
-                    true
-                )
+                if selfObj.object and (not selfObj.object.is_valid or selfObj.object:is_valid())
+                    and target and (not target.is_valid or target:is_valid())
+                    and selfObj.object:get_pos() and target:get_pos()
+                then
+                    selfObj.object:set_attach(
+                        target,
+                        '',
+                        position,
+                        rotation,
+                        true
+                    )
+                end
             end)
 
             selfObj._attached = true
             selfObj._attached_to.type = pointed_thing.type
             selfObj._attached_to.pos = position
 
-            -- remove last arrow when too many already attached
-            local children = {}
-            local projectile_entity = self.registered_arrows[selfObj._arrow_name].custom.projectile_entity
-
-            for _, object in ipairs(pointed_thing.ref:get_children()) do
-                if object:get_luaentity() and object:get_luaentity().name == projectile_entity then
-                    table.insert(children, object)
+            -- Cap attached arrows on entity across all arrow types
+            local arrow_children = {}
+            for _, child in ipairs(target:get_children()) do
+                local child_ent = child:get_luaentity()
+                if child_ent and (child_ent._is_arrow or (child_ent.name and child_ent.name:find('^x_bows:'))) then
+                    table.insert(arrow_children, child)
                 end
             end
-
-            if #children > 5 then
-                children[1]:remove()
+            if #arrow_children > 5 then
+                local old_child = arrow_children[1]
+                local old_ent = old_child:get_luaentity()
+                if old_ent then
+                    XBowsEntityDef.cleanup(old_ent)
+                end
+                old_child:remove()
             end
 
-            if pointed_thing.ref:is_player() then
-                local on_hit_player_callback = self.registered_arrows[selfObj._arrow_name].custom.on_hit_player
-
-                if on_hit_player_callback then
-                    on_hit_player_callback(selfObj, pointed_thing)
+            if is_player then
+                local on_hit_player_cb = self.registered_arrows[selfObj._arrow_name].custom.on_hit_player
+                if on_hit_player_cb then
+                    on_hit_player_cb(selfObj, pointed_thing)
                 end
             else
-                local on_hit_entity_callback = self.registered_arrows[selfObj._arrow_name].custom.on_hit_entity
-
-                if on_hit_entity_callback then
-                    on_hit_entity_callback(selfObj, pointed_thing)
+                local on_hit_entity_cb = self.registered_arrows[selfObj._arrow_name].custom.on_hit_entity
+                if on_hit_entity_cb then
+                    on_hit_entity_cb(selfObj, pointed_thing)
                 end
             end
 
-            return
+            hit = true
+            break
 
-        elseif pointed_thing.type == 'node' and not selfObj._attached then
-            local node = core.get_node(pointed_thing.under)
-            local node_def = core.registered_nodes[node.name]
+        elseif pointed_thing.type == 'node' then
+            local node = core.get_node_or_nil(pointed_thing.under)
+            local node_def = node and core.registered_nodes[node.name]
 
-            if not node_def then
-                return
-            end
+            if node_def then
+                if node_def.drawtype == 'liquid' then
+                    in_liquid = true
+                    local viscosity = (node_def.liquid_viscosity and node_def.liquid_viscosity > 0)
+                        and node_def.liquid_viscosity or 1
 
-            selfObj._velocity = selfObj.object:get_velocity()
+                    if not selfObj._in_liquid then
+                        -- Initial liquid entry: shock drag, replace air trail with attached bubble trail
+                        selfObj._in_liquid = true
 
-            if node_def.drawtype == 'liquid' and not selfObj._is_drowning then
-                selfObj._is_drowning = true
-                selfObj._in_liquid = true
-                local drag = 1 / (node_def.liquid_viscosity * 6)
-                selfObj.object:set_velocity(vector.multiply(selfObj._velocity, drag))
-                selfObj.object:set_acceleration({ x = 0, y = -1.0, z = 0 })
+                        if selfObj._trail_spawner_id then
+                            core.delete_particlespawner(selfObj._trail_spawner_id)
+                            selfObj._trail_spawner_id = nil
+                        end
 
-                XBows:get_particle_effect_for_arrow('bubble', selfObj._old_pos)
-            elseif selfObj._is_drowning then
-                selfObj._is_drowning = false
+                        if not selfObj._bubble_spawner_id then
+                            selfObj._bubble_spawner_id = self:get_particle_effect_for_arrow('bubble', nil, selfObj.object)
+                        end
 
-                if selfObj._velocity then
-                    selfObj.object:set_velocity(selfObj._velocity)
-                end
+                        local cur_vel = selfObj.object:get_velocity()
+                        if cur_vel then
+                            local entry_factor = math.max(0.20, 0.40 / (viscosity * 0.5 + 0.5))
+                            local new_vel = {
+                                x = cur_vel.x * entry_factor,
+                                y = math.max(-3.5, cur_vel.y * entry_factor),
+                                z = cur_vel.z * entry_factor
+                            }
+                            selfObj.object:set_velocity(new_vel)
+                            selfObj.object:set_acceleration({ x = 0, y = -3.0, z = 0 })
+                        end
+                    else
+                        -- Continuous liquid ballistics: smooth hydrodynamic drag & natural downward terminal sinking
+                        local cur_vel = selfObj.object:get_velocity()
+                        if cur_vel then
+                            local horiz = math.sqrt(cur_vel.x ^ 2 + cur_vel.z ^ 2)
+                            local terminal_sink = -2.8 * math.sqrt(viscosity)
 
-                selfObj.object:set_acceleration({ x = 0, y = -9.81, z = 0 })
-            end
+                            if horiz > 0.15 then
+                                -- Forward speed bleeds off smoothly without packet-spamming oscillation
+                                local drag_factor = math.max(0.0, 1.0 - (3.5 * viscosity * dtime))
+                                local new_y = cur_vel.y > terminal_sink
+                                    and math.max(terminal_sink, cur_vel.y - (4.0 * dtime))
+                                    or terminal_sink
 
-            if XBows.mesecons and node.name == 'x_bows:target' then
-                local distance = vector.distance(pointed_thing.under, ip_pos)
-                distance = math.floor(distance * 100) / 100
-
-                -- only close to the center of the target will trigger signal
-                if distance < 0.54 then
-                    mesecon.receptor_on(pointed_thing.under)
-                    core.get_node_timer(pointed_thing.under):start(2)
-                end
-            end
-
-            if node_def.walkable then
-                selfObj.object:set_velocity({ x = 0, y = 0, z = 0 })
-                selfObj.object:set_acceleration({ x = 0, y = 0, z = 0 })
-                selfObj.object:set_pos(ip_pos)
-                selfObj.object:set_rotation(selfObj.object:get_rotation())
-                selfObj._attached = true
-                selfObj._attached_to.type = pointed_thing.type
-                selfObj._attached_to.pos = pointed_thing.under
-                selfObj.object:set_properties({ collisionbox = { -0.2, -0.2, -0.2, 0.2, 0.2, 0.2 } })
-
-                -- remove last arrow when too many already attached
-                local children = {}
-                local projectile_entity = self.registered_arrows[selfObj._arrow_name].custom.projectile_entity
-
-                for _, object in ipairs(core.get_objects_inside_radius(pointed_thing.under, 1)) do
-                    if not object:is_player()
-                        and object:get_luaentity()
-                        and object:get_luaentity().name == projectile_entity
-                    then
-                        table.insert(children, object)
+                                selfObj.object:set_velocity({
+                                    x = cur_vel.x * drag_factor,
+                                    y = new_y,
+                                    z = cur_vel.z * drag_factor
+                                })
+                                selfObj.object:set_acceleration({ x = 0, y = -1.5, z = 0 })
+                            elseif not selfObj._is_drowning then
+                                -- Settled sinking phase: steady terminal downward sinking.
+                                -- Zero acceleration avoids continuous network packet floods to clients
+                                selfObj._is_drowning = true
+                                selfObj.object:set_velocity({ x = 0, y = terminal_sink, z = 0 })
+                                selfObj.object:set_acceleration({ x = 0, y = 0, z = 0 })
+                            end
+                        end
                     end
+                elseif node_def.walkable then
+                    -- Stop attached particle trails (air trail & bubble trail)
+                    XBowsEntityDef.cleanup(selfObj)
+
+                    selfObj.object:set_velocity({ x = 0, y = 0, z = 0 })
+                    selfObj.object:set_acceleration({ x = 0, y = 0, z = 0 })
+                    selfObj.object:set_pos(ip_pos)
+                    selfObj.object:set_rotation(selfObj.object:get_rotation())
+                    selfObj._attached = true
+                    selfObj._attached_to.type = pointed_thing.type
+                    selfObj._attached_to.pos = pointed_thing.under
+                    selfObj.object:set_properties({ collisionbox = { -0.2, -0.2, -0.2, 0.2, 0.2, 0.2 } })
+
+                    -- Mesecons target node support
+                    if XBows.mesecons and node.name == 'x_bows:target' then
+                        local distance = vector.distance(pointed_thing.under, ip_pos)
+                        distance = math.floor(distance * 100) / 100
+                        if distance < 0.54 then
+                            mesecon.receptor_on(pointed_thing.under)
+                            core.get_node_timer(pointed_thing.under):start(2)
+                        end
+                    end
+
+                    -- Cap attached arrows in 1 node radius across all arrow types
+                    local node_arrows = {}
+                    for _, object in ipairs(core.get_objects_inside_radius(pointed_thing.under, 1)) do
+                        if not object:is_player() then
+                            local ent_obj = object:get_luaentity()
+                            if ent_obj and (ent_obj._is_arrow or (ent_obj.name and ent_obj.name:find('^x_bows:'))) then
+                                table.insert(node_arrows, object)
+                            end
+                        end
+                    end
+                    if #node_arrows > 5 then
+                        local old_arrow = node_arrows[1]
+                        local old_ent = old_arrow:get_luaentity()
+                        if old_ent then
+                            XBowsEntityDef.cleanup(old_ent)
+                        end
+                        old_arrow:remove()
+                    end
+
+                    -- Wiggle animation
+                    local x_bows_registered_entity_def = self.registered_entities[selfObj.name]
+                    if x_bows_registered_entity_def and x_bows_registered_entity_def._custom.animations.on_hit_node then
+                        selfObj.object:set_animation(
+                            unpack(x_bows_registered_entity_def._custom.animations.on_hit_node)
+                        )
+                    end
+
+                    local on_hit_node_cb = self.registered_arrows[selfObj._arrow_name].custom.on_hit_node
+                    if on_hit_node_cb then
+                        on_hit_node_cb(selfObj, pointed_thing)
+                    end
+
+                    local shooter = (selfObj._user_name and core.get_player_by_name(selfObj._user_name))
+                        or (selfObj._user and selfObj._user:is_valid() and selfObj._user:is_player() and selfObj._user)
+
+                    if node_def.on_punch and shooter then
+                        node_def.on_punch(
+                            pointed_thing.under,
+                            { name = node.name, param1 = node.param1, param2 = node.param2 },
+                            shooter,
+                            pointed_thing
+                        )
+                    end
+
+                    -- Node impact shrapnel particles (Newton's 3rd law recoil opposite to hit surface)
+                    local normal = (pointed_thing.above and pointed_thing.under and not vector.equals(pointed_thing.above, pointed_thing.under))
+                        and vector.subtract(pointed_thing.above, pointed_thing.under)
+                        or vector.new(0, 1, 0)
+                    if normal.x == 0 and normal.y == 0 and normal.z == 0 then
+                        normal = vector.new(0, 1, 0)
+                    end
+
+                    local spawn_pos = vector.add(ip_pos, vector.multiply(normal, 0.05))
+                    local min_vel, max_vel = get_shrapnel_velocity(normal)
+
+                    if core.has_feature and core.has_feature({ dynamic_add_media_table = true, particlespawner_tweenable = true }) then
+                        -- Modern syntax (v5.6.0+)
+                        core.add_particlespawner({
+                            amount = 10,
+                            time = 0.1,
+                            pos = spawn_pos,
+                            radius = { min = 0.05, max = 0.25 },
+                            vel = {
+                                min = min_vel,
+                                max = max_vel,
+                            },
+                            acc = vector.new(0, -9.81, 0),
+                            drag = vector.new(0.3, 0.05, 0.3),
+                            bounce = { min = 0.2, max = 0.4 },
+                            exptime = { min = 0.5, max = 1.0 },
+                            size = { min = 0.7, max = 1.5 },
+                            node = { name = node_def.name },
+                            collisiondetection = true,
+                            collision_removal = false,
+                            object_collision = false,
+                        })
+                    else
+                        -- Graceful fallback for older engines (< v5.6)
+                        core.add_particlespawner({
+                            amount = 10,
+                            time = 0.1,
+                            minpos = vector.subtract(spawn_pos, 0.15),
+                            maxpos = vector.add(spawn_pos, 0.15),
+                            minvel = min_vel,
+                            maxvel = max_vel,
+                            minacc = vector.new(0, -9.81, 0),
+                            maxacc = vector.new(0, -9.81, 0),
+                            minexptime = 0.5,
+                            maxexptime = 1.0,
+                            minsize = 0.7,
+                            maxsize = 1.5,
+                            node = { name = node_def.name },
+                            collisiondetection = true,
+                            collision_removal = false,
+                            object_collision = false,
+                        })
+                    end
+
+                    core.sound_play({
+                        name = selfObj._sound_hit,
+                        gain = 0.6,
+                    }, {
+                        pos = pointed_thing.under,
+                        pitch = math.random(7, 13) / 10,
+                        max_hear_distance = 16
+                    }, true)
+
+                    hit = true
+                    break
                 end
-
-                if #children > 5 then
-                    children[1]:remove()
-                end
-
-                ---Wiggle
-                local x_bows_registered_entity_def = self.registered_entities[selfObj.name]
-                if x_bows_registered_entity_def and x_bows_registered_entity_def._custom.animations.on_hit_node then
-                    selfObj.object:set_animation(
-                        unpack(x_bows_registered_entity_def._custom.animations.on_hit_node)--[[@as table]]
-                    )
-                end
-
-                ---API callbacks
-                local on_hit_node_callback = self.registered_arrows[selfObj._arrow_name].custom.on_hit_node
-
-                if on_hit_node_callback then
-                    on_hit_node_callback(selfObj, pointed_thing)
-                end
-
-                if node_def.on_punch then
-                    node_def.on_punch(
-                        pointed_thing.under,
-                        { name = node.name, param1 = node.param1, param2 = node.param2 },
-                        selfObj._user,
-                        pointed_thing
-                    )
-                end
-
-                local new_pos = selfObj.object:get_pos()
-
-                if new_pos then
-                    core.add_particlespawner({
-                        amount = 5,
-                        time = 0.25,
-                        minpos = { x = new_pos.x - 0.4, y = new_pos.y + 0.2, z = new_pos.z - 0.4 },
-                        maxpos = { x = new_pos.x + 0.4, y = new_pos.y + 0.3, z = new_pos.z + 0.4 },
-                        minvel = { x = 0, y = 3, z = 0 },
-                        maxvel = { x = 0, y = 4, z = 0 },
-                        minacc = { x = 0, y = -28, z = 0 },
-                        maxacc = { x = 0, y = -32, z = 0 },
-                        minexptime = 1,
-                        maxexptime = 1.5,
-                        node = { name = node_def.name },
-                        collisiondetection = true,
-                        object_collision = true,
-                    })
-                end
-
-                core.sound_play({
-                    name = selfObj._sound_hit,
-                    gain = 0.6,
-                }, {
-                    pos = pointed_thing.under,
-                    pitch = math.random(7, 13) / 10,
-                    max_hear_distance = 16
-                }, true)
-
-                return
             end
         end
-        pointed_thing = ray:next()
     end
 
-    selfObj._old_pos = pos
+    -- Exit water transition (e.g. shot through thin waterfall/fountain into open air)
+    if selfObj._in_liquid and not in_liquid and not hit then
+        selfObj._in_liquid = false
+        selfObj._is_drowning = false
+        if selfObj._bubble_spawner_id then
+            core.delete_particlespawner(selfObj._bubble_spawner_id)
+            selfObj._bubble_spawner_id = nil
+        end
+        selfObj.object:set_acceleration({ x = selfObj._acc_x, y = selfObj._acc_y, z = selfObj._acc_z })
+    end
+
+    if not hit then
+        selfObj._old_pos = pos
+    end
 end
 
 ---Function receive a "luaentity" table as `self`. Called when somebody punches the object.
@@ -1985,7 +2273,8 @@ function XBows.register_entity(self, name, def)
         textures = { 'air' },
         hp_max = 1,
         visual_size = { x = 1, y = 1, z = 1 },
-        glow = 1
+        glow = 1,
+        static_save = false
     }, def.initial_properties or {})
 
     def.on_death = function(selfObj, killer)
@@ -1998,6 +2287,14 @@ function XBows.register_entity(self, name, def)
 
     def.on_activate = function(selfObj, killer)
         return XBowsEntityDef:on_activate(selfObj, killer)
+    end
+
+    def.on_deactivate = function(selfObj, removal)
+        return XBowsEntityDef:on_deactivate(selfObj, removal)
+    end
+
+    if def._custom.on_deactivate then
+        def.on_deactivate = def._custom.on_deactivate
     end
 
     def.on_step = function(selfObj, dtime)
@@ -2018,8 +2315,10 @@ function XBows.register_entity(self, name, def)
         initial_properties = def.initial_properties,
         on_death = def.on_death,
         on_activate = def.on_activate,
+        on_deactivate = def.on_deactivate,
         on_step = def.on_step,
-        on_punch = def.on_punch
+        on_punch = def.on_punch,
+        static_save = false
     })
 end
 
@@ -3206,7 +3505,7 @@ local function split(str)
 end
 
 function XBows.show_damage_numbers(self, pos, damage, is_crit, player)
-    if not player then
+    if not player or not player:is_valid() or not player:is_player() then
         return
     end
 
@@ -3240,7 +3539,7 @@ function XBows.show_damage_numbers(self, pos, damage, is_crit, player)
 
     for i, value in ipairs(results) do
         if i == 1 then
-            texture = texture .. '[combine:' .. 7 * #results .. 'x' .. 9 * #results .. ':0,0=x_bows_dmg_' .. value .. '.png'
+            texture = texture .. '[combine:' .. 7 * #results .. 'x9:0,0=x_bows_dmg_' .. value .. '.png'
         else
             texture = texture .. ':' .. dmg_nr_offset .. ',0=x_bows_dmg_' .. value .. '.png'
         end
@@ -3258,23 +3557,177 @@ function XBows.show_damage_numbers(self, pos, damage, is_crit, player)
             texture = texture .. '^[colorize:#FFFF00:127'
         end
 
-        ---show damage texture
-        core.add_particlespawner({
-            amount = 1,
-            time = 0.01,
-            minpos = { x = pos.x, y = pos.y + 1, z = pos.z },
-            maxpos = { x = pos.x, y = pos.y + 2, z = pos.z },
-            minvel = { x = math.random(-1, 1), y = 5, z = math.random(-1, 1) },
-            maxvel = { x = math.random(-1, 1), y = 5, z = math.random(-1, 1) },
-            minacc = { x = math.random(-1, 1), y = -7, z = math.random(-1, 1) },
-            maxacc = { x = math.random(-1, 1), y = -7, z = math.random(-1, 1) },
-            minexptime = 2,
-            maxexptime = 2,
-            minsize = size,
-            maxsize = size,
-            texture = texture,
-            collisiondetection = true,
-            glow = 10
-        })
+        -- Calculate flyout direction towards the shooter
+        local spawn_pos = vector.new(pos.x, pos.y + 1.4, pos.z)
+        local player_pos = player:get_pos()
+        local to_player
+        if player_pos then
+            local eye_pos = vector.new(player_pos.x, player_pos.y + 1.5, player_pos.z)
+            to_player = vector.direction(spawn_pos, eye_pos)
+            if vector.length(to_player) < 0.001 then
+                to_player = vector.new(0, 0, 1)
+            end
+        else
+            to_player = vector.new(0, 0, 1)
+        end
+
+        local flyout_speed = 1.6
+        local spread_x = (math.random() - 0.5) * 0.35
+        local spread_z = (math.random() - 0.5) * 0.35
+
+        local min_vel = vector.new(
+            to_player.x * flyout_speed + spread_x - 0.1,
+            3.4,
+            to_player.z * flyout_speed + spread_z - 0.1
+        )
+        local max_vel = vector.new(
+            to_player.x * flyout_speed + spread_x + 0.1,
+            4.2,
+            to_player.z * flyout_speed + spread_z + 0.1
+        )
+
+        if core.has_feature and core.has_feature({ dynamic_add_media_table = true, particlespawner_tweenable = true }) then
+            -- Modern syntax (Luanti 5.6.0+)
+            core.add_particlespawner({
+                amount = 1,
+                time = 0.01,
+                playername = player:get_player_name(),
+                pos = spawn_pos,
+                vel = { min = min_vel, max = max_vel },
+                acc = vector.new(0, -2.2, 0),
+                drag = vector.new(0.4, 0.05, 0.4),
+                exptime = { min = 1.8, max = 2.4 },
+                size = { min = size, max = size },
+                texture = {
+                    name = texture,
+                    alpha_tween = { 1.0, 0.0 }, -- Fades out smoothly as it floats
+                    scale_tween = {
+                        { x = is_crit and 1.35 or 1.15, y = is_crit and 1.35 or 1.15 },
+                        { x = 0.9, y = 0.9 },
+                    },
+                    blend = 'alpha',
+                },
+                glow = 12,
+                collisiondetection = true,
+                bounce = { min = 0.1, max = 0.2 },
+            })
+        else
+            -- Graceful fallback for older clients (< v5.6)
+            core.add_particlespawner({
+                amount = 1,
+                time = 0.01,
+                playername = player:get_player_name(),
+                minpos = spawn_pos,
+                maxpos = spawn_pos,
+                minvel = min_vel,
+                maxvel = max_vel,
+                minacc = vector.new(0, -2.2, 0),
+                maxacc = vector.new(0, -2.2, 0),
+                minexptime = 1.8,
+                maxexptime = 2.4,
+                minsize = size,
+                maxsize = size,
+                texture = texture,
+                glow = 10,
+                collisiondetection = true,
+            })
+        end
+    end
+end
+
+---Cleanup player resources on leave
+---@param player ObjectRef
+function XBows.on_leaveplayer(player)
+    if not player then
+        return
+    end
+
+    XBows:reset_charged_bow(player, true)
+    XBowsQuiver:close_quiver(player)
+
+    local player_name = player:get_player_name()
+
+    if XBows.charge_sound_after_job and XBows.charge_sound_after_job[player_name] then
+        for _, v in pairs(XBows.charge_sound_after_job[player_name]) do
+            if v and v.cancel then
+                v:cancel()
+            end
+        end
+        XBows.charge_sound_after_job[player_name] = nil
+    end
+
+    if XBowsQuiver.after_job and XBowsQuiver.after_job[player_name] then
+        for _, v in pairs(XBowsQuiver.after_job[player_name]) do
+            if v and v.cancel then
+                v:cancel()
+            end
+        end
+        XBowsQuiver.after_job[player_name] = nil
+    end
+
+    if XBowsQuiver.hud_item_ids and XBowsQuiver.hud_item_ids[player_name] then
+        XBowsQuiver.hud_item_ids[player_name] = nil
+    end
+
+    if XBowsQuiver.quiver_empty_state and XBowsQuiver.quiver_empty_state[player_name] then
+        XBowsQuiver.quiver_empty_state[player_name] = nil
+    end
+
+    if XBows.player_bow_sneak then
+        XBows.player_bow_sneak[player_name] = nil
+    end
+
+    if XBows.last_shot_time then
+        XBows.last_shot_time[player_name] = nil
+    end
+end
+
+---Cleanup player state on death
+---@param player ObjectRef
+---@param reason table
+function XBows.on_dieplayer(player, reason)
+    if not player or not player:is_valid() then
+        return
+    end
+
+    local player_name = player:get_player_name()
+
+    -- Reset aiming physics, FOV zoom, and sneak state if aiming on death
+    if XBows.player_bow_sneak and XBows.player_bow_sneak[player_name] and XBows.player_bow_sneak[player_name].sneak then
+        if XBows.playerphysics then
+            playerphysics.remove_physics_factor(player, 'speed', 'x_bows:bow_charged_speed')
+        elseif XBows.player_monoids then
+            player_monoids.speed:del_change(player, 'x_bows:bow_charged_speed')
+        elseif XBows.pova then
+            pova.del_override(player_name, 'x_bows:bow_charged_speed')
+            pova.do_override(player)
+        end
+        XBows.player_bow_sneak[player_name].sneak = false
+        player:set_fov(0, true, 0.4)
+    end
+
+    if XBowsQuiver.quiver_empty_state then
+        XBowsQuiver.quiver_empty_state[player_name] = nil
+    end
+
+    XBows:reset_charged_bow(player, true)
+    XBowsQuiver:close_quiver(player)
+end
+
+---Cancel residual double-punch melee packet if the player just shot a bow within 0.25s
+---@param player ObjectRef Target player
+---@param hitter ObjectRef Attacking player or entity
+---@param time_from_last_punch number
+---@param tool_capabilities table
+---@param dir Vector
+---@param damage number
+---@return boolean|nil True to suppress punch
+function XBows.on_punchplayer(player, hitter, time_from_last_punch, tool_capabilities, dir, damage)
+    if hitter and hitter:is_player() and XBows.last_shot_time then
+        local attacker_name = hitter:get_player_name()
+        local last_shot = XBows.last_shot_time[attacker_name]
+        if last_shot and (core.get_us_time() - last_shot) < 250000 then
+            return true
+        end
     end
 end
