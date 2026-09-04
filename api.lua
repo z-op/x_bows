@@ -1714,24 +1714,94 @@ end
 ---@param player ObjectRef
 ---@param quiver_id? string If `nil` then all open quivers will be closed
 ---@return nil
+function XBowsQuiver.get_or_init_quiver_id(self, stack)
+    if not stack or stack:is_empty() then
+        return ''
+    end
+
+    local meta = stack:get_meta()
+    local qid = meta:get_string('quiver_id')
+
+    if qid == '' then
+        qid = stack:get_name() .. '_' .. XBows.uuid()
+        meta:set_string('quiver_id', qid)
+    end
+
+    return qid
+end
+
+---Initializes a quiver in an inventory slot, ensuring it has an ID, creating its detached inventory and setting visual state.
+---@param self XBowsQuiver
+---@param player ObjectRef
+---@param inventory InvRef
+---@param listname string
+---@param index? number
+function XBowsQuiver.init_quiver_in_slot(self, player, inventory, listname, index)
+    index = index or 1
+    local stack = inventory:get_stack(listname, index)
+    if not stack or stack:is_empty() then
+        return
+    end
+
+    if stack:get_name() == 'x_bows:quiver_open' then
+        stack = self:get_replacement_item(stack, 'x_bows:quiver')
+    end
+
+    local quiver_id = self:get_or_init_quiver_id(stack)
+    inventory:set_stack(listname, index, stack)
+
+    local st_meta = stack:get_meta()
+    local detached_inv = self:get_or_create_detached_inv(
+        quiver_id,
+        player:get_player_name(),
+        st_meta:get_string('quiver_items')
+    )
+
+    if detached_inv then
+        if detached_inv:is_empty('main') then
+            XBowsQuiver.quiver_empty_state[player:get_player_name()] = false
+            self:show_3d_quiver(player, { is_empty = true })
+        else
+            XBowsQuiver.quiver_empty_state[player:get_player_name()] = true
+            self:show_3d_quiver(player)
+        end
+    end
+end
+
+---Close one or all open quivers in players inventory
+---@param self XBowsQuiver
+---@param player ObjectRef
+---@param quiver_id? string If `nil` then all open quivers will be closed
+---@return nil
 function XBowsQuiver.close_quiver(self, player, quiver_id)
     local player_inv = player:get_inventory()
+    if not player_inv then
+        return
+    end
 
-    ---find matching quiver item in players inventory with the open formspec name
-    if player_inv and player_inv:contains_item('main', 'x_bows:quiver_open') then
+    -- Normalize x_bows:quiver_inv if it holds an open quiver
+    local q_st = player_inv:get_stack('x_bows:quiver_inv', 1)
+    if not q_st:is_empty() and q_st:get_name() == 'x_bows:quiver_open' then
+        if not quiver_id or q_st:get_meta():get_string('quiver_id') == quiver_id then
+            local replace_item = self:get_replacement_item(q_st, 'x_bows:quiver')
+            player_inv:set_stack('x_bows:quiver_inv', 1, replace_item)
+        end
+    end
+
+    ---find matching quiver item in players main inventory
+    if player_inv:contains_item('main', 'x_bows:quiver_open') then
         local inv_list = player_inv:get_list('main')
 
         for i, st in ipairs(inv_list) do
             local st_meta = st:get_meta()
 
             if not st:is_empty() and st:get_name() == 'x_bows:quiver_open' then
-                if quiver_id and st_meta:get_string('quiver_id') == quiver_id then
+                if not quiver_id or st_meta:get_string('quiver_id') == quiver_id then
                     local replace_item = self:get_replacement_item(st, 'x_bows:quiver')
                     player_inv:set_stack('main', i, replace_item)
-                    break
-                else
-                    local replace_item = self:get_replacement_item(st, 'x_bows:quiver')
-                    player_inv:set_stack('main', i, replace_item)
+                    if quiver_id then
+                        break
+                    end
                 end
             end
         end
@@ -1744,19 +1814,8 @@ end
 ---@param to_item_name string transfer data to this item
 ---@return ItemStack ItemStack replacement item
 function XBowsQuiver.get_replacement_item(self, from_stack, to_item_name)
-    ---@type ItemStack
-    local replace_item = ItemStack({
-        name = to_item_name,
-        count = from_stack:get_count(),
-        wear = from_stack:get_wear()
-    })
-    local replace_item_meta = replace_item:get_meta()
-    local from_stack_meta = from_stack:get_meta()
-
-    replace_item_meta:set_string('quiver_items', from_stack_meta:get_string('quiver_items'))
-    replace_item_meta:set_string('quiver_id', from_stack_meta:get_string('quiver_id'))
-    replace_item_meta:set_string('description', from_stack_meta:get_string('description'))
-
+    local replace_item = ItemStack(from_stack)
+    replace_item:set_name(to_item_name)
     return replace_item
 end
 
@@ -1769,50 +1828,40 @@ function XBowsQuiver.get_itemstack_arrow_from_quiver(self, player)
     local player_inv = player:get_inventory()
     local wielded_stack = player:get_wielded_item()
     ---@type ItemStack|nil
-    local found_arrow_stack
+    local found_arrow_stack = nil
     local found_arrow_stack_idx = 1
     local prev_detached_inv_list = {}
-    local quiver_id
-    local quiver_name
+    local quiver_id = nil
+    local quiver_name = nil
 
     ---check quiver inventory slot
     if player_inv and player_inv:contains_item('x_bows:quiver_inv', 'x_bows:quiver') then
         local player_name = player:get_player_name()
         local quiver_stack = player_inv:get_stack('x_bows:quiver_inv', 1)
-        local st_meta = quiver_stack:get_meta()
-        quiver_id = st_meta:get_string('quiver_id')
+        quiver_id = self:get_or_init_quiver_id(quiver_stack)
+        player_inv:set_stack('x_bows:quiver_inv', 1, quiver_stack)
 
+        local st_meta = quiver_stack:get_meta()
         local detached_inv = self:get_or_create_detached_inv(
             quiver_id,
             player_name,
             st_meta:get_string('quiver_items')
         )
 
-        if not detached_inv:is_empty('main') then
+        if detached_inv and not detached_inv:is_empty('main') then
             local detached_inv_list = detached_inv:get_list('main')
+            prev_detached_inv_list = detached_inv_list
 
             ---find arrows inside quiver inventory
             for j, qst in ipairs(detached_inv_list) do
-                ---save copy of inv list before we take the item
-                table.insert(prev_detached_inv_list, detached_inv:get_stack('main', j))
-
                 if not qst:is_empty() and not found_arrow_stack then
                     local is_allowed_ammunition = self:is_allowed_ammunition(wielded_stack:get_name(), qst:get_name())
 
                     if is_allowed_ammunition then
                         quiver_name = quiver_stack:get_name()
-                        found_arrow_stack = qst:take_item()
+                        found_arrow_stack = ItemStack({ name = qst:get_name(), count = 1 })
                         found_arrow_stack_idx = j
-
-                        ---X Enchanting
-                        local wielded_stack_meta = wielded_stack:get_meta()
-                        local is_infinity = wielded_stack_meta:get_float('is_infinity')
-
-                        if not self:is_creative(player_name) and is_infinity == 0 then
-                            -- take item will be set
-                            detached_inv:set_list('main', detached_inv_list)
-                            self:save(detached_inv, player, true)
-                        end
+                        break
                     end
                 end
             end
@@ -1824,31 +1873,30 @@ function XBowsQuiver.get_itemstack_arrow_from_quiver(self, player)
         end
     end
 
-    if self.fallback_quiver then
-        ---find matching quiver item in players inventory with the open formspec name
+    if not found_arrow_stack and self.fallback_quiver then
+        ---find matching quiver item in players inventory
         if player_inv and player_inv:contains_item('main', 'x_bows:quiver') then
             local inv_list = player_inv:get_list('main')
 
             for i, st in ipairs(inv_list) do
                 if not st:is_empty() and st:get_name() == 'x_bows:quiver' then
-                    local st_meta = st:get_meta()
                     local player_name = player:get_player_name()
-                    quiver_id = st_meta:get_string('quiver_id')
+                    quiver_id = self:get_or_init_quiver_id(st)
+                    player_inv:set_stack('main', i, st)
 
+                    local st_meta = st:get_meta()
                     local detached_inv = self:get_or_create_detached_inv(
                         quiver_id,
                         player_name,
                         st_meta:get_string('quiver_items')
                     )
 
-                    if not detached_inv:is_empty('main') then
+                    if detached_inv and not detached_inv:is_empty('main') then
                         local detached_inv_list = detached_inv:get_list('main')
+                        prev_detached_inv_list = detached_inv_list
 
                         ---find arrows inside quiver inventory
                         for j, qst in ipairs(detached_inv_list) do
-                            ---save copy of inv list before we take the item
-                            table.insert(prev_detached_inv_list, detached_inv:get_stack('main', j))
-
                             if not qst:is_empty() and not found_arrow_stack then
                                 local is_allowed_ammunition = self:is_allowed_ammunition(
                                     wielded_stack:get_name(),
@@ -1857,13 +1905,9 @@ function XBowsQuiver.get_itemstack_arrow_from_quiver(self, player)
 
                                 if is_allowed_ammunition then
                                     quiver_name = st:get_name()
-                                    found_arrow_stack = qst:take_item()
+                                    found_arrow_stack = ItemStack({ name = qst:get_name(), count = 1 })
                                     found_arrow_stack_idx = j
-
-                                    if not self:is_creative(player_name) then
-                                        detached_inv:set_list('main', detached_inv_list)
-                                        self:save(detached_inv, player, true)
-                                    end
+                                    break
                                 end
                             end
                         end
@@ -1873,7 +1917,6 @@ function XBowsQuiver.get_itemstack_arrow_from_quiver(self, player)
                 if found_arrow_stack then
                     ---show HUD - quiver inventory
                     self:udate_or_create_hud(player, prev_detached_inv_list, found_arrow_stack_idx)
-
                     break
                 end
             end
@@ -2047,10 +2090,21 @@ function XBowsQuiver.udate_or_create_hud(self, player, inv_list, idx)
         end
     end
 
-    ---@param v_player ObjectRef
-    table.insert(self.after_job[player_name], core.after(10, function(v_player)
-        self:remove_hud(v_player)
-    end, player))
+    ---@param v_player_name string
+    table.insert(self.after_job[player_name], core.after(10, function(v_player_name)
+        local v_player = core.get_player_by_name(v_player_name)
+        if v_player and v_player:is_valid() then
+            self:remove_hud(v_player)
+        end
+    end, player_name))
+end
+
+---Alias for typo in method name
+XBowsQuiver.update_or_create_hud = XBowsQuiver.udate_or_create_hud
+
+---Alias for backwards compatibility and cross-object safety
+XBows.get_or_create_detached_inv = function(self, ...)
+    return XBowsQuiver:get_or_create_detached_inv(...)
 end
 
 ---Get existing detached inventory or create new one
@@ -2058,13 +2112,13 @@ end
 ---@param quiver_id string
 ---@param player_name string
 ---@param quiver_items? string
----@return InvRef
+---@return InvRef|nil
 function XBowsQuiver.get_or_create_detached_inv(self, quiver_id, player_name, quiver_items)
-    local detached_inv
-
-    if quiver_id ~= '' then
-        detached_inv = core.get_inventory({ type = 'detached', name = quiver_id })
+    if not quiver_id or quiver_id == '' then
+        return nil
     end
+
+    local detached_inv = core.get_inventory({ type = 'detached', name = quiver_id })
 
     if not detached_inv then
         detached_inv = core.create_detached_inventory(quiver_id, {
@@ -2100,7 +2154,7 @@ function XBowsQuiver.get_or_create_detached_inv(self, quiver_id, player_name, qu
             ---@param stack ItemStack
             ---@param player ObjectRef
             allow_take = function(inv, listname, index, stack, player)
-                if core.get_item_group(stack:get_name(), 'arrow') ~= 0 and self:quiver_can_allow(inv, player) then
+                if self:quiver_can_allow(inv, player) then
                     return stack:get_count()
                 else
                     return 0
@@ -2155,57 +2209,68 @@ function XBowsQuiver.get_or_create_detached_inv(self, quiver_id, player_name, qu
         }, player_name)
 
         detached_inv:set_size('main', 3 * 1)
-    end
 
-    ---populate items in inventory
-    if quiver_items and quiver_items ~= '' then
-        self:set_string_to_inv(detached_inv, quiver_items)
+        ---populate items in inventory only upon creation
+        if quiver_items and quiver_items ~= '' then
+            self:set_string_to_inv(detached_inv, quiver_items)
+        end
     end
 
     return detached_inv
 end
 
----Create formspec
+---Get formspec for quiver
 ---@param self XBowsQuiver
----@param name string name of the form
----@return string
+---@param name string
+---@return string Formspec
 function XBowsQuiver.get_formspec(self, name)
-    local width = 3
-    local height = 1
-    local list_w = 8
-    local list_pos_x = (list_w - width) / 2
+    -- Fetch inventory to check which slots currently have arrows
+    local inv = core.get_inventory({ type = 'detached', name = name })
+    local invlist = inv and inv:get_list('main')
 
     local formspec = {
-        'size[' .. list_w .. ',6]',
-        'list[detached:' .. name .. ';main;' .. list_pos_x .. ',0.3;' .. width .. ',1;]',
-        'list[current_player;main;0,' .. (height + 0.85) .. ';' .. list_w .. ',1;]',
-        'list[current_player;main;0,' .. (height + 2.08) .. ';' .. list_w .. ',3;8]',
-        'listring[detached:' .. name .. ';main]',
-        'listring[current_player;main]'
+        'formspec_version[6]',
+        'size[10.75,7.4]',
+        'box[0,0;10.75,7.4;#101010]',
+        'spacing[0.25,0.25]',
+
+        -- 1. Sleek dark mode theme for inventory slots and hover states
+        'listcolors[#1a1a1a;#2c2c2c;#333333;#0d0d0d;#ffffff]',
+
+        -- 2. Quiver container (3 slots, centered horizontally)
+        'container[3.625,0.5]',
     }
 
-    if core.global_exists('default') then
-        formspec[#formspec + 1] = default.get_hotbar_bg(0, height + 0.85)
-    end
-
-    --update formspec
-    local inv = core.get_inventory({ type = 'detached', name = name })
-    local invlist = inv:get_list(name)
-
-    ---inventory slots overlay
-    local px, py = list_pos_x, 0.3
-
+    --- Placeholder arrow icons for empty quiver slots (relative to container, placed before list)
     for i = 1, 3 do
-        if not invlist or invlist[i]:is_empty() then
-            formspec[#formspec + 1] = 'image[' .. px .. ',' .. py .. ';1,1;x_bows_arrow_slot.png]'
+        if not invlist or not invlist[i] or invlist[i]:is_empty() then
+            local px = (i - 1) * 1.25
+            formspec[#formspec + 1] = 'image[' .. px .. ',0;1,1;x_bows_arrow_slot.png]'
         end
-
-        px = px + 1
     end
 
-    formspec = table.concat(formspec, '')
+    --- Quiver detached inventory (3 slots)
+    formspec[#formspec + 1] = 'list[detached:' .. name .. ';main;0,0;3,1;]'
+    formspec[#formspec + 1] = 'container_end[]'
 
-    return formspec
+    -- 3. Full player inventory container (8 columns x 4 rows)
+    formspec[#formspec + 1] = 'container[0.5,1.9]'
+
+    --- Main storage inventory (24 slots: rows 2-4, slots 9 to 32)
+    formspec[#formspec + 1] = 'list[current_player;main;0,0;8,3;8]'
+
+    --- Sleek accent divider line between main storage and hotbar
+    formspec[#formspec + 1] = 'box[0,3.65;9.75,0.02;#282828]'
+
+    --- Active Hotbar (8 slots: row 1, slots 1 to 8)
+    formspec[#formspec + 1] = 'list[current_player;main;0,3.85;8,1;0]'
+    formspec[#formspec + 1] = 'container_end[]'
+
+    -- 4. Shift-click rings between quiver and player inventory
+    formspec[#formspec + 1] = 'listring[detached:' .. name .. ';main]'
+    formspec[#formspec + 1] = 'listring[current_player;main]'
+
+    return table.concat(formspec, '')
 end
 
 ---Convert inventory of itemstacks to serialized string
@@ -2238,11 +2303,15 @@ end
 ---@param str string previously stringified inventory of itemstacks
 ---@return nil
 function XBowsQuiver.set_string_to_inv(self, inv, str)
-    local t = core.deserialize(str)
+    local t = (str and str ~= '') and core.deserialize(str) or nil
+    local size = inv:get_size('main')
 
-    for i, item in ipairs(t) do
-        if not item.is_empty then
+    for i = 1, size do
+        local item = t and t[i]
+        if item and not item.is_empty then
             inv:set_stack('main', i, ItemStack(item))
+        else
+            inv:set_stack('main', i, ItemStack(nil))
         end
     end
 end
@@ -2252,11 +2321,14 @@ end
 ---@param inv InvRef
 ---@param player ObjectRef
 ---@param quiver_is_closed? boolean
----@return nil
+---@return boolean True if quiver was found in player inventory and saved
 function XBowsQuiver.save(self, inv, player, quiver_is_closed)
     local player_inv = player:get_inventory() --[[@as InvRef]]
+    if not player_inv then
+        return false
+    end
+
     local inv_loc = inv:get_location()
-    local quiver_item_name = quiver_is_closed and 'x_bows:quiver' or 'x_bows:quiver_open'
     local player_quiver_inv_stack = player_inv:get_stack('x_bows:quiver_inv', 1)
 
     if not player_quiver_inv_stack:is_empty()
@@ -2268,20 +2340,24 @@ function XBowsQuiver.save(self, inv, player, quiver_is_closed)
 
         st_meta:set_string('quiver_items', string_from_inventory_result.inv_string)
 
-        ---update description
-        local new_description = player_quiver_inv_stack:get_short_description() .. '\n' ..
-            string_from_inventory_result.content_description .. '\n'
+        ---update description while preserving base stats (faster arrows, bonus damage)
+        local qdef = self.registered_quivers[player_quiver_inv_stack:get_name()]
+        local base_desc = (qdef and qdef.short_description) or player_quiver_inv_stack:get_short_description()
+        local new_description = base_desc .. '\n' .. string_from_inventory_result.content_description .. '\n'
 
         st_meta:set_string('description', new_description)
         player_inv:set_stack('x_bows:quiver_inv', 1, player_quiver_inv_stack)
-    elseif player_inv and player_inv:contains_item('main', quiver_item_name) then
-        ---find matching quiver item in players inventory with the open formspec name
+        return true
+    elseif player_inv then
+        ---find matching quiver item in players inventory
         local inv_list = player_inv:get_list('main')
 
         for i, st in ipairs(inv_list) do
+            local st_name = st:get_name()
             local st_meta = st:get_meta()
 
-            if not st:is_empty() and st:get_name() == quiver_item_name
+            if not st:is_empty()
+                and (st_name == 'x_bows:quiver' or st_name == 'x_bows:quiver_open')
                 and st_meta:get_string('quiver_id') == inv_loc.name
             then
                 ---save inventory items in quiver item meta
@@ -2289,17 +2365,20 @@ function XBowsQuiver.save(self, inv, player, quiver_is_closed)
 
                 st_meta:set_string('quiver_items', string_from_inventory_result.inv_string)
 
-                ---update description
-                local new_description = st:get_short_description() .. '\n' ..
-                    string_from_inventory_result.content_description .. '\n'
+                ---update description while preserving base stats (faster arrows, bonus damage)
+                local qdef = self.registered_quivers[st_name]
+                local base_desc = (qdef and qdef.short_description) or st:get_short_description()
+                local new_description = base_desc .. '\n' .. string_from_inventory_result.content_description .. '\n'
 
                 st_meta:set_string('description', new_description)
                 player_inv:set_stack('main', i, st)
 
-                break
+                return true
             end
         end
     end
+
+    return false
 end
 
 ---Check if we are allowing actions in the correct quiver inventory
@@ -2317,15 +2396,16 @@ function XBowsQuiver.quiver_can_allow(self, inv, player)
     then
         ---find quiver in player `quiver_inv` inv list
         return true
-    elseif player_inv and player_inv:contains_item('main', 'x_bows:quiver_open') then
+    elseif player_inv then
         ---find quiver in player `main` inv list
-        ---matching quiver item in players inventory with the open formspec name
         local inv_list = player_inv:get_list('main')
 
         for i, st in ipairs(inv_list) do
+            local st_name = st:get_name()
             local st_meta = st:get_meta()
 
-            if not st:is_empty() and st:get_name() == 'x_bows:quiver_open'
+            if not st:is_empty()
+                and (st_name == 'x_bows:quiver' or st_name == 'x_bows:quiver_open')
                 and st_meta:get_string('quiver_id') == inv_loc.name
             then
                 return true
@@ -2342,16 +2422,9 @@ end
 ---@param user ObjectRef
 ---@return ItemStack
 function XBows.open_quiver(self, itemstack, user)
-    local itemstack_meta = itemstack:get_meta()
     local pname = user:get_player_name()
-    local quiver_id = itemstack_meta:get_string('quiver_id')
-
-    ---create inventory id and save it
-    if quiver_id == '' then
-        quiver_id = itemstack:get_name() .. '_' .. self.uuid()
-        itemstack_meta:set_string('quiver_id', quiver_id)
-    end
-
+    local quiver_id = XBowsQuiver:get_or_init_quiver_id(itemstack)
+    local itemstack_meta = itemstack:get_meta()
     local quiver_items = itemstack_meta:get_string('quiver_items')
 
     XBowsQuiver:get_or_create_detached_inv(quiver_id, pname, quiver_items)
@@ -2379,16 +2452,12 @@ function XBowsQuiver.sfinv_register_page(self)
             local formspec = {
                 ---arrow
                 'label[0,0;' .. core.formspec_escape(S('Arrows')) .. ':]',
-                'list[current_player;x_bows:arrow_inv;0,0.5;1,1;]',
                 'image[0,0.5;1,1;x_bows_arrow_slot.png]',
-                'listring[current_player;x_bows:arrow_inv]',
-                'listring[current_player;main]',
+                'list[current_player;x_bows:arrow_inv;0,0.5;1,1;]',
                 ---quiver
                 'label[3.5,0;' .. core.formspec_escape(S('Quiver')) .. ':]',
-                'list[current_player;x_bows:quiver_inv;3.5,0.5;1,1;]',
                 'image[3.5,0.5;1,1;x_bows_quiver_slot.png]',
-                'listring[current_player;x_bows:quiver_inv]',
-                'listring[current_player;main]',
+                'list[current_player;x_bows:quiver_inv;3.5,0.5;1,1;]',
                 ---settings button
                 'image_button[7,3.5;1,1;x_bows_settings_btn.png;x_bows_settings_btn;]',
                 'tooltip[x_bows_settings_btn;' .. core.formspec_escape(S('X Bows Settings')) .. ']'
@@ -2410,8 +2479,12 @@ function XBowsQuiver.sfinv_register_page(self)
             end
 
             if context._itemstack_quiver and not context._itemstack_quiver:is_empty() then
+                local quiver_id = self:get_or_init_quiver_id(context._itemstack_quiver)
+                player_inv:set_stack('x_bows:quiver_inv', 1, context._itemstack_quiver)
+
                 local st_meta = context._itemstack_quiver:get_meta()
-                local quiver_id = st_meta:get_string('quiver_id')
+                self:get_or_create_detached_inv(quiver_id, player:get_player_name(), st_meta:get_string('quiver_items'))
+
                 local short_description = context._itemstack_quiver:get_short_description()
 
                 ---description
@@ -2422,6 +2495,9 @@ function XBowsQuiver.sfinv_register_page(self)
 
                 formspec[#formspec + 1] = 'list[detached:' .. quiver_id .. ';main;4.5,0.5;3,1;]'
                 formspec[#formspec + 1] = 'listring[detached:' .. quiver_id .. ';main]'
+                formspec[#formspec + 1] = 'listring[current_player;main]'
+            else
+                formspec[#formspec + 1] = 'listring[current_player;x_bows:quiver_inv]'
                 formspec[#formspec + 1] = 'listring[current_player;main]'
             end
 
@@ -2478,13 +2554,9 @@ function XBowsQuiver.i3_register_page(self)
                 ---arrow
                 'label[0.5,1;' .. core.formspec_escape(S('Arrows')) .. ':]',
                 'list[current_player;x_bows:arrow_inv;0.5,1.5;1,1;]',
-                'listring[current_player;x_bows:arrow_inv]',
-                'listring[current_player;main]',
                 ---quiver
                 'label[5,1;' .. core.formspec_escape(S('Quiver')) .. ':]',
                 'list[current_player;x_bows:quiver_inv;5,1.5;1,1;]',
-                'listring[current_player;x_bows:quiver_inv]',
-                'listring[current_player;main]',
                 ---settings button
                 'image_button[8.5,5.5;1,1;x_bows_settings_btn.png;x_bows_settings_btn;]',
                 'tooltip[x_bows_settings_btn;' .. core.formspec_escape(S('X Bows Settings')) .. ']'
@@ -2506,14 +2578,20 @@ function XBowsQuiver.i3_register_page(self)
             end
 
             if context._itemstack_quiver and not context._itemstack_quiver:is_empty() then
+                local quiver_id = self:get_or_init_quiver_id(context._itemstack_quiver)
+                player_inv:set_stack('x_bows:quiver_inv', 1, context._itemstack_quiver)
+
                 local st_meta = context._itemstack_quiver:get_meta()
-                local quiver_id = st_meta:get_string('quiver_id')
+                self:get_or_create_detached_inv(quiver_id, player:get_player_name(), st_meta:get_string('quiver_items'))
 
                 ---description
                 formspec[#formspec + 1] = 'label[5,3;' ..
                     core.formspec_escape(context._itemstack_quiver:get_short_description()) .. ']'
                 formspec[#formspec + 1] = 'list[detached:' .. quiver_id .. ';main;6.3,1.5;3,1;]'
                 formspec[#formspec + 1] = 'listring[detached:' .. quiver_id .. ';main]'
+                formspec[#formspec + 1] = 'listring[current_player;main]'
+            else
+                formspec[#formspec + 1] = 'listring[current_player;x_bows:quiver_inv]'
                 formspec[#formspec + 1] = 'listring[current_player;main]'
             end
 
@@ -2535,14 +2613,10 @@ function XBowsQuiver.ui_register_page(self)
                 'label[0.5,0.5;' .. core.formspec_escape(S('Arrows')) .. ':]',
                 unified_inventory.single_slot(0.4, 0.9),
                 'list[current_player;x_bows:arrow_inv;0.5,1;1,1;]',
-                'listring[current_player;x_bows:arrow_inv]',
-                'listring[current_player;main]',
                 ---quiver
                 'label[5,0.5;' .. core.formspec_escape(S('Quiver')) .. ':]',
                 unified_inventory.single_slot(4.9, 0.9),
                 'list[current_player;x_bows:quiver_inv;5,1;1,1;]',
-                'listring[current_player;x_bows:quiver_inv]',
-                'listring[current_player;main]',
                 ---settings button
                 'image_button[9,4.5;1,1;x_bows_settings_btn.png;x_bows_settings_btn;]',
                 'tooltip[x_bows_settings_btn;' .. core.formspec_escape(S('X Bows Settings')) .. ']'
@@ -2564,8 +2638,12 @@ function XBowsQuiver.ui_register_page(self)
 
 
             if context._itemstack_quiver and not context._itemstack_quiver:is_empty() then
+                local quiver_id = self:get_or_init_quiver_id(context._itemstack_quiver)
+                local player_inv = player:get_inventory()
+                player_inv:set_stack('x_bows:quiver_inv', 1, context._itemstack_quiver)
+
                 local st_meta = context._itemstack_quiver:get_meta()
-                local quiver_id = st_meta:get_string('quiver_id')
+                self:get_or_create_detached_inv(quiver_id, player:get_player_name(), st_meta:get_string('quiver_items'))
 
                 ---description
                 formspec[#formspec + 1] = 'label[5,2.5;' ..
@@ -2575,6 +2653,9 @@ function XBowsQuiver.ui_register_page(self)
                 formspec[#formspec + 1] = unified_inventory.single_slot(8.9, 0.9)
                 formspec[#formspec + 1] = 'list[detached:' .. quiver_id .. ';main;6.5,1;3,1;]'
                 formspec[#formspec + 1] = 'listring[detached:' .. quiver_id .. ';main]'
+                formspec[#formspec + 1] = 'listring[current_player;main]'
+            else
+                formspec[#formspec + 1] = 'listring[current_player;x_bows:quiver_inv]'
                 formspec[#formspec + 1] = 'listring[current_player;main]'
             end
 
@@ -2639,24 +2720,31 @@ function XBowsQuiver.show_3d_quiver(self, player, props)
 
         return
     elseif self._3d_armor then
-        core.after(0.1, function()
+        core.after(0.1, function(v_name)
+            local v_player = core.get_player_by_name(v_name)
+            if not v_player or not v_player:is_valid() then
+                return
+            end
+
+            if not armor or not armor.textures or not armor.textures[v_name] then
+                return
+            end
+
             player_textures = {
-                armor.textures[p_name].skin,
-                armor.textures[p_name].armor,
-                armor.textures[p_name].wielditem,
+                armor.textures[v_name].skin,
+                armor.textures[v_name].armor,
+                armor.textures[v_name].wielditem,
                 quiver_texture
             }
 
-            if player_textures then
-                if _props.is_empty and not self.quiver_empty_state[player:get_player_name()] then
-                    self.quiver_empty_state[player:get_player_name()] = true
-                    player_api.set_textures(player, player_textures)
-                elseif not _props.is_empty and self.quiver_empty_state[player:get_player_name()] then
-                    self.quiver_empty_state[player:get_player_name()] = false
-                    player_api.set_textures(player, player_textures)
-                end
+            if _props.is_empty and not self.quiver_empty_state[v_name] then
+                self.quiver_empty_state[v_name] = true
+                player_api.set_textures(v_player, player_textures)
+            elseif not _props.is_empty and self.quiver_empty_state[v_name] then
+                self.quiver_empty_state[v_name] = false
+                player_api.set_textures(v_player, player_textures)
             end
-        end)
+        end, p_name)
 
         return
     elseif self.u_skins then
@@ -2738,21 +2826,22 @@ function XBowsQuiver.hide_3d_quiver(self, player)
     elseif self._3d_armor then
         core.after(0.1, function(v_name)
             local v_player = core.get_player_by_name(v_name)
-            if not v_player then
+            if not v_player or not v_player:is_valid() then
+                return
+            end
+
+            if not armor or not armor.textures or not armor.textures[v_name] then
                 return
             end
 
             player_textures = {
-                armor.textures[p_name].skin,
-                armor.textures[p_name].armor,
-                armor.textures[p_name].wielditem,
+                armor.textures[v_name].skin,
+                armor.textures[v_name].armor,
+                armor.textures[v_name].wielditem,
                 'x_bows_quiver_blank_mesh.png'
             }
 
-            if player_textures then
-                player_api.set_textures(v_player, player_textures)
-            end
-
+            player_api.set_textures(v_player, player_textures)
         end, p_name)
 
         return

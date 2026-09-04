@@ -138,20 +138,13 @@ core.register_allow_player_inventory_action(function(player, action, inventory, 
     ---arrow inventory
     if action == 'move' and inventory_info.to_list == 'x_bows:arrow_inv' then
         local stack = inventory:get_stack(inventory_info.from_list, inventory_info.from_index)
-
         if core.get_item_group(stack:get_name(), 'arrow') ~= 0 then
             return inventory_info.count
         else
             return 0
         end
-    elseif action == 'move' and inventory_info.from_list == 'x_bows:arrow_inv' and inventory_info.to_list ~= 'x_bows:quiver_inv' then
-        local stack = inventory:get_stack(inventory_info.from_list, inventory_info.from_index)
-
-        if core.get_item_group(stack:get_name(), 'arrow') ~= 0 then
-            return inventory_info.count
-        else
-            return 0
-        end
+    elseif action == 'move' and inventory_info.from_list == 'x_bows:arrow_inv' then
+        return inventory_info.count
     elseif action == 'put' and inventory_info.listname == 'x_bows:arrow_inv' then
         if core.get_item_group(inventory_info.stack:get_name(), 'arrow') ~= 0 then
             return inventory_info.stack:get_count()
@@ -159,11 +152,7 @@ core.register_allow_player_inventory_action(function(player, action, inventory, 
             return 0
         end
     elseif action == 'take' and inventory_info.listname == 'x_bows:arrow_inv' then
-        if core.get_item_group(inventory_info.stack:get_name(), 'arrow') ~= 0 then
-            return inventory_info.stack:get_count()
-        else
-            return 0
-        end
+        return inventory_info.stack:get_count()
     end
 
     ---quiver inventory
@@ -175,12 +164,7 @@ core.register_allow_player_inventory_action(function(player, action, inventory, 
             return 0
         end
     elseif action == 'move' and inventory_info.from_list == 'x_bows:quiver_inv' then
-        local stack = inventory:get_stack(inventory_info.from_list, inventory_info.from_index)
-        if core.get_item_group(stack:get_name(), 'quiver') ~= 0 then
-            return inventory_info.count
-        else
-            return 0
-        end
+        return inventory_info.count
     elseif action == 'put' and inventory_info.listname == 'x_bows:quiver_inv' then
         if core.get_item_group(inventory_info.stack:get_name(), 'quiver') ~= 0 then
             return inventory_info.stack:get_count()
@@ -188,14 +172,10 @@ core.register_allow_player_inventory_action(function(player, action, inventory, 
             return 0
         end
     elseif action == 'take' and inventory_info.listname == 'x_bows:quiver_inv' then
-        if core.get_item_group(inventory_info.stack:get_name(), 'quiver') ~= 0 then
-            return inventory_info.stack:get_count()
-        else
-            return 0
-        end
+        return inventory_info.stack:get_count()
     end
 
-    return inventory_info.count or inventory_info.stack:get_count()
+    return nil
 end)
 
 core.register_on_player_inventory_action(function(player, action, inventory, inventory_info)
@@ -235,25 +215,22 @@ core.register_on_player_inventory_action(function(player, action, inventory, inv
     end
 
     ---quiver
-    if action == 'move' and inventory_info.to_list == 'x_bows:quiver_inv' then
-        local stack = inventory:get_stack(inventory_info.to_list, inventory_info.to_index)
+    if (action == 'move' and inventory_info.to_list == 'x_bows:quiver_inv')
+        or (action == 'put' and inventory_info.listname == 'x_bows:quiver_inv')
+    then
+        local to_idx = (action == 'move') and inventory_info.to_index or 1
+        XBowsQuiver:init_quiver_in_slot(player, inventory, 'x_bows:quiver_inv', to_idx)
 
-        ---init detached inventory if not already
-        local st_meta = stack:get_meta()
-        local quiver_id = st_meta:get_string('quiver_id')
-
-        if quiver_id == '' then
-            quiver_id = stack:get_name() .. '_' .. XBows.uuid()
-            st_meta:set_string('quiver_id', quiver_id)
-            inventory:set_stack(inventory_info.to_list, inventory_info.to_index, stack)
+        if XBows.i3 then
+            i3.set_fs(player)
+        elseif XBows.unified_inventory then
+            unified_inventory.set_inventory_formspec(player, 'x_bows:quiver_page')
+        else
+            sfinv.set_player_inventory_formspec(player)
         end
-
-        local detached_inv = XBowsQuiver:get_or_create_detached_inv(
-            quiver_id,
-            player:get_player_name(),
-            st_meta:get_string('quiver_items')
-        )
-
+    elseif (action == 'move' and inventory_info.from_list == 'x_bows:quiver_inv')
+        or (action == 'take' and inventory_info.listname == 'x_bows:quiver_inv')
+    then
         if XBows.i3 then
             i3.set_fs(player)
         elseif XBows.unified_inventory then
@@ -263,47 +240,7 @@ core.register_on_player_inventory_action(function(player, action, inventory, inv
         end
 
         ---set player visual
-        if detached_inv:is_empty('main') then
-            XBowsQuiver.quiver_empty_state[player:get_player_name()] = false
-            XBowsQuiver:show_3d_quiver(player, { is_empty = true })
-        else
-            XBowsQuiver.quiver_empty_state[player:get_player_name()] = true
-            XBowsQuiver:show_3d_quiver(player)
-        end
-    elseif action == 'move' and inventory_info.from_list == 'x_bows:quiver_inv' then
-        local stack = inventory:get_stack(inventory_info.from_list, inventory_info.from_index)
-
-        if XBows.i3 then
-            i3.set_fs(player)
-        elseif XBows.unified_inventory then
-            unified_inventory.set_inventory_formspec(player, 'x_bows:quiver_page')
-        else
-            sfinv.set_player_inventory_formspec(player)
-        end
-
-        ---set player visual
-        if stack:is_empty() then
-            XBowsQuiver:hide_3d_quiver(player)
-        end
-    elseif action == 'put' and inventory_info.listname == 'x_bows:quiver_inv' then
-        if XBows.i3 then
-            i3.set_fs(player)
-        elseif XBows.unified_inventory then
-            unified_inventory.set_inventory_formspec(player, 'x_bows:quiver_page')
-        else
-            sfinv.set_player_inventory_formspec(player)
-        end
-    elseif action == 'take' and inventory_info.listname == 'x_bows:quiver_inv' then
-        if XBows.i3 then
-            i3.set_fs(player)
-        elseif XBows.unified_inventory then
-            unified_inventory.set_inventory_formspec(player, 'x_bows:quiver_page')
-        else
-            sfinv.set_player_inventory_formspec(player)
-        end
-
-        ---set player visual
-        if inventory:is_empty(inventory_info.listname) then
+        if inventory:is_empty('x_bows:quiver_inv') then
             XBowsQuiver:hide_3d_quiver(player)
         end
     end
@@ -337,50 +274,48 @@ core.register_globalstep(function(dtime)
 
     if bow_charged_timer > 0.5 then
         for _, player in ipairs(core.get_connected_players()) do
-            local player_name = player:get_player_name()
-            local wielded_stack = player:get_wielded_item()
-            local wielded_stack_name = wielded_stack:get_name()
+            if player and player:is_valid() then
+                local player_name = player:get_player_name()
+                local wielded_stack = player:get_wielded_item()
+                local wielded_stack_name = wielded_stack and wielded_stack:get_name() or ''
 
-            if not wielded_stack_name then
-                return
-            end
-
-            if not XBows.player_bow_sneak[player_name] then
-                XBows.player_bow_sneak[player_name] = {}
-            end
-
-            if core.get_item_group(wielded_stack_name, 'bow_charged') ~= 0
-                and not XBows.player_bow_sneak[player_name].sneak
-            then
-                --charged weapon
-                if XBows.playerphysics then
-                    playerphysics.add_physics_factor(player, 'speed', 'x_bows:bow_charged_speed', 0.25)
-                elseif XBows.player_monoids then
-                    player_monoids.speed:add_change(player, 0.25, 'x_bows:bow_charged_speed')
-                elseif XBows.pova then
-                    pova.add_override(player_name, 'x_bows:bow_charged_speed', {speed = -0.75})
-                    pova.do_override(player)
+                if not XBows.player_bow_sneak[player_name] then
+                    XBows.player_bow_sneak[player_name] = {}
                 end
 
-                XBows.player_bow_sneak[player_name].sneak = true
-                player:set_fov(0.9, true, 0.4)
-            elseif core.get_item_group(wielded_stack_name, 'bow_charged') == 0
-                and XBows.player_bow_sneak[player_name].sneak
-            then
-                if XBows.playerphysics then
-                    playerphysics.remove_physics_factor(player, 'speed', 'x_bows:bow_charged_speed')
-                elseif XBows.player_monoids then
-                    player_monoids.speed:del_change(player, 'x_bows:bow_charged_speed')
-                elseif XBows.pova then
-                    pova.del_override(player_name, 'x_bows:bow_charged_speed')
-                    pova.do_override(player)
+                if core.get_item_group(wielded_stack_name, 'bow_charged') ~= 0
+                    and not XBows.player_bow_sneak[player_name].sneak
+                then
+                    --charged weapon
+                    if XBows.playerphysics then
+                        playerphysics.add_physics_factor(player, 'speed', 'x_bows:bow_charged_speed', 0.25)
+                    elseif XBows.player_monoids then
+                        player_monoids.speed:add_change(player, 0.25, 'x_bows:bow_charged_speed')
+                    elseif XBows.pova then
+                        pova.add_override(player_name, 'x_bows:bow_charged_speed', {speed = -0.75})
+                        pova.do_override(player)
+                    end
+
+                    XBows.player_bow_sneak[player_name].sneak = true
+                    player:set_fov(0.9, true, 0.4)
+                elseif core.get_item_group(wielded_stack_name, 'bow_charged') == 0
+                    and XBows.player_bow_sneak[player_name].sneak
+                then
+                    if XBows.playerphysics then
+                        playerphysics.remove_physics_factor(player, 'speed', 'x_bows:bow_charged_speed')
+                    elseif XBows.player_monoids then
+                        player_monoids.speed:del_change(player, 'x_bows:bow_charged_speed')
+                    elseif XBows.pova then
+                        pova.del_override(player_name, 'x_bows:bow_charged_speed')
+                        pova.do_override(player)
+                    end
+
+                    XBows.player_bow_sneak[player_name].sneak = false
+                    player:set_fov(0, true, 0.4)
                 end
 
-                XBows.player_bow_sneak[player_name].sneak = false
-                player:set_fov(0, true, 0.4)
+                XBows:reset_charged_bow(player)
             end
-
-            XBows:reset_charged_bow(player)
         end
 
         bow_charged_timer = 0
