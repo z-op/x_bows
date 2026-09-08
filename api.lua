@@ -1510,6 +1510,98 @@ local function remove_arrow_entity(arrow_obj)
     end
 end
 
+---Transfer attached arrows from source player to corpse entity
+---@param source_player ObjectRef
+---@param corpse_obj ObjectRef
+---@return number count Number of arrows transferred
+function XBows.transfer_arrows_to_corpse(source_player, corpse_obj)
+    if not source_player or (source_player.is_valid and not source_player:is_valid()) then
+        return 0
+    end
+    if not corpse_obj or (corpse_obj.is_valid and not corpse_obj:is_valid()) then
+        return 0
+    end
+
+    local arrows = XBows.get_attached_arrows(source_player)
+    local count = 0
+    if #arrows > 0 then
+        for _, arrow in ipairs(arrows) do
+            if arrow and (not arrow.is_valid or arrow:is_valid()) and arrow.get_attach and arrow.set_attach then
+                local _, bone, pos, rot = arrow:get_attach()
+                bone = bone or ''
+                pos = pos or vector.new(0, 0, 0)
+                rot = rot or { x = 0, y = 0, z = 0 }
+
+                local target_bone = bone
+                local target_pos = pos
+                local target_rot = rot
+
+                -- If arrow was attached to root '', convert to Body or lay transform
+                if target_bone == '' then
+                    local has_body = false
+                    if corpse_obj.get_bone_position then
+                        local bpos = corpse_obj:get_bone_position('Body')
+                        if bpos then
+                            has_body = true
+                        end
+                    else
+                        has_body = true
+                    end
+
+                    if has_body then
+                        target_bone = 'Body'
+                        target_pos, target_rot = calculate_body_transform(pos.x, pos.y, pos.z, rot.x, rot.y, rot.z)
+                    else
+                        -- Pure root lay pose transform
+                        target_pos = vector.new(pos.x, 2.0 + pos.z, -(pos.y - 6.5))
+                        target_rot = { x = rot.x - 90, y = rot.y, z = rot.z }
+                    end
+                end
+
+                arrow:set_attach(corpse_obj, target_bone, target_pos, target_rot, true)
+
+                local arrow_ent = arrow.get_luaentity and arrow:get_luaentity()
+                if arrow_ent then
+                    arrow_ent._attached = true
+                    arrow_ent._attached_to = arrow_ent._attached_to or {}
+                    arrow_ent._attached_to.type = 'object'
+                    arrow_ent._attached_to.pos = target_pos
+                    arrow_ent._attached_bone = target_bone
+                end
+
+                count = count + 1
+            end
+        end
+    end
+
+    -- Cap attached arrows on corpse to 5
+    local corpse_arrows = XBows.get_attached_arrows(corpse_obj)
+    while #corpse_arrows > 5 do
+        remove_arrow_entity(table.remove(corpse_arrows, 1))
+    end
+
+    return count
+end
+
+---Safely clear and remove any attached arrows from an object (e.g. living player on respawn)
+---@param target ObjectRef
+---@return number count Number of arrows removed
+function XBows.clear_attached_arrows(target)
+    local arrows = XBows.get_attached_arrows(target)
+    local count = 0
+    for _, arrow in ipairs(arrows) do
+        remove_arrow_entity(arrow)
+        count = count + 1
+    end
+    return count
+end
+
+---Safely clean up all attached arrows from a corpse before or upon corpse removal
+---@param corpse_obj ObjectRef
+---@return number count
+function XBows.cleanup_corpse_arrows(corpse_obj)
+    return XBows.clear_attached_arrows(corpse_obj)
+end
 
 ---Function receive a "luaentity" table as `self`. Called when the object is instantiated.
 ---@param self EntityDef|EntityDefCustom|XBows
@@ -2069,7 +2161,9 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                 XBows:show_damage_numbers(selfObj.object:get_pos(), desired_damage, selfObj._is_critical_hit, shooter)
             end
 
-            if pointed_thing.ref:get_hp() <= 0 then
+            -- If mob entity died or was removed from this hit, remove arrow immediately.
+            -- For players, keep the arrow attached so it transfers to their fallen corpse.
+            if not is_player and pointed_thing.ref:get_hp() <= 0 then
                 selfObj.object:remove()
                 return
             end
@@ -3881,6 +3975,13 @@ function XBows.on_dieplayer(player, reason)
     XBowsQuiver:close_quiver(player)
 end
 
+---Cleanup attached arrows on respawn
+---@param player ObjectRef
+function XBows.on_respawnplayer(player)
+    if player and (not player.is_valid or player:is_valid()) then
+        XBows.clear_attached_arrows(player)
+    end
+end
 
 ---Cancel residual double-punch melee packet if the player just shot a bow within 0.25s
 ---@param player ObjectRef Target player

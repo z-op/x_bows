@@ -29,6 +29,7 @@ dofile(path .. '/arrow.lua')
 dofile(path .. '/items.lua')
 dofile(path .. '/privileges.lua')
 dofile(path .. '/mod_support_bones.lua')
+dofile(path .. '/mod_support_deathstats.lua')
 
 if XBows.i3 then
     XBowsQuiver:i3_register_page()
@@ -83,6 +84,7 @@ end)
 
 core.register_on_leaveplayer(XBows.on_leaveplayer)
 core.register_on_dieplayer(XBows.on_dieplayer)
+core.register_on_respawnplayer(XBows.on_respawnplayer)
 core.register_on_punchplayer(XBows.on_punchplayer)
 
 if XBows.settings.x_bows_show_3d_quiver and XBows.player_api then

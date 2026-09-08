@@ -85,5 +85,6 @@ read_globals = {
     "wardrobe",
     "3d_armor",
     "skinsdb",
-    "skins"
+    "skins",
+    "deathstats"
 }
