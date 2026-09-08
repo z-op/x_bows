@@ -1329,6 +1329,188 @@ function XBows.calculate_knockback_velocity(direction_or_self, is_critical_or_di
     )
 end
 
+---Helper to calculate Body bone local position and rotation with front/back penetration
+---@param x number
+---@param y number
+---@param z number
+---@param rx number
+---@param ry number
+---@param rz number
+---@return Vector bone_pos
+---@return table bone_rot
+local function calculate_body_transform(x, y, z, rx, ry, rz)
+    local pz = -z
+    local penetration = 2.8
+    if z > 1.0 then
+        -- Front shot: arrow enters from front (z > 1.0).
+        -- Torso front surface is at bone z = -1.25.
+        -- Shift inward towards positive bone z, embedding into the chest.
+        pz = math.min(0.2, pz + penetration)
+    elseif z < -1.0 then
+        -- Back shot: arrow enters from back (z < -1.0).
+        -- Torso back surface is at bone z = +1.25.
+        -- Shift inward towards negative bone z, embedding into the back.
+        pz = math.max(-0.2, pz - penetration)
+    end
+    return vector.new(-x, y - 6.5, pz), {
+        x = rx,
+        y = (ry + 180) % 360,
+        z = rz
+    }
+end
+
+---Calculate the appropriate bone, local position, and local rotation for arrow impact on humanoid targets
+---@param target ObjectRef
+---@param position Vector Local position in target's root reference frame (model units, 1 node = 10 units)
+---@param rotation table Euler angles in degrees { x, y, z }
+---@return string bone_name Target bone name, or '' if attaching to root
+---@return Vector bone_pos Local position in bone's reference frame
+---@return table bone_rot Local rotation in bone's reference frame
+function XBows.calculate_impact_bone(target, position, rotation)
+    if not target or (target.is_valid and not target:is_valid()) or not position or not rotation then
+        return '', position or vector.new(0, 0, 0), rotation or { x = 0, y = 0, z = 0 }
+    end
+
+    local is_humanoid = false
+    if target:is_player() then
+        is_humanoid = true
+    else
+        local props = target.get_properties and target:get_properties()
+        local mesh = props and props.mesh
+        if mesh and type(mesh) == 'string' then
+            if mesh == 'character.b3d' or mesh:find('^character.*%.b3d$')
+                or mesh:find('3d_armor.*%.b3d$') or mesh:find('skinsdb.*%.b3d$')
+                or mesh:find('x_bows.*character.*%.b3d$') then
+                is_humanoid = true
+            end
+        end
+    end
+
+    if not is_humanoid then
+        return '', position, rotation
+    end
+
+    local x = position.x
+    local y = position.y
+    local z = position.z
+    local rx = rotation.x or 0
+    local ry = rotation.y or 0
+    local rz = rotation.z or 0
+
+    local bone_name
+    local bone_pos
+    local bone_rot
+
+    if y >= 12.5 then
+        bone_name = 'Head'
+        bone_pos = vector.new(-x, y - 12.8, -z)
+        bone_rot = {
+            x = rx,
+            y = (ry + 180) % 360,
+            z = rz
+        }
+    elseif y < 6.5 then
+        if x > 0 then
+            bone_name = 'Leg_Right'
+            bone_pos = vector.new(1.0 - x, 6.5 - y, z)
+            bone_rot = {
+                x = rx,
+                y = ry,
+                z = (rz + 180) % 360
+            }
+        else
+            bone_name = 'Leg_Left'
+            bone_pos = vector.new(-1.0 - x, 6.5 - y, z)
+            bone_rot = {
+                x = rx,
+                y = ry,
+                z = (rz + 180) % 360
+            }
+        end
+    else
+        -- 6.5 <= y < 12.5
+        if x > 2.0 then
+            bone_name = 'Arm_Right'
+            bone_pos = vector.new(3.15 - x, 12.0 - y, z)
+            bone_rot = {
+                x = rx,
+                y = ry,
+                z = (rz + 180) % 360
+            }
+        elseif x < -2.0 then
+            bone_name = 'Arm_Left'
+            bone_pos = vector.new(-3.15 - x, 12.0 - y, z)
+            bone_rot = {
+                x = rx,
+                y = ry,
+                z = (rz + 180) % 360
+            }
+        else
+            bone_name = 'Body'
+            bone_pos, bone_rot = calculate_body_transform(x, y, z, rx, ry, rz)
+        end
+    end
+
+    -- Verify target supports bone positioning/attachment for this bone if queryable
+    if target.get_bone_position then
+        local bpos = target:get_bone_position(bone_name)
+        if not bpos then
+            -- Target model lacks this bone, try Body fallback
+            local body_bpos = target:get_bone_position('Body')
+            if body_bpos then
+                bone_name = 'Body'
+                bone_pos, bone_rot = calculate_body_transform(x, y, z, rx, ry, rz)
+            else
+                -- Fall back to root node attachment
+                return '', position, rotation
+            end
+        end
+    end
+
+    return bone_name, bone_pos, bone_rot
+end
+
+---Get all active attached arrow child entities on a target object
+---@param target ObjectRef
+---@return table List of ObjectRef arrow children
+function XBows.get_attached_arrows(target)
+    if not target or (target.is_valid and not target:is_valid()) then
+        return {}
+    end
+    if not target.get_children then
+        return {}
+    end
+    local arrow_children = {}
+    local children = target:get_children()
+    if type(children) ~= 'table' then
+        return {}
+    end
+    for _, child in ipairs(children) do
+        if child and (not child.is_valid or child:is_valid()) then
+            local child_ent = child.get_luaentity and child:get_luaentity()
+            if child_ent and (child_ent._is_arrow or (child_ent.name and child_ent.name:find('^x_bows:'))) then
+                table.insert(arrow_children, child)
+            end
+        end
+    end
+    return arrow_children
+end
+
+---Safely cleanup and remove an attached arrow entity
+---@param arrow_obj ObjectRef
+local function remove_arrow_entity(arrow_obj)
+    if arrow_obj and (not arrow_obj.is_valid or arrow_obj:is_valid()) then
+        local ent = arrow_obj.get_luaentity and arrow_obj:get_luaentity()
+        if ent and XBowsEntityDef and XBowsEntityDef.cleanup then
+            XBowsEntityDef.cleanup(ent)
+        end
+        if arrow_obj.remove then
+            arrow_obj:remove()
+        end
+    end
+end
+
+
 ---Function receive a "luaentity" table as `self`. Called when the object is instantiated.
 ---@param self EntityDef|EntityDefCustom|XBows
 ---@param selfObj EnityCustomAttrDef
@@ -1351,6 +1533,7 @@ function XBowsEntityDef.on_activate(self, selfObj, staticdata, dtime_s)
         type = '',
         pos = nil
     }
+    selfObj._attached_bone = ''
     selfObj._is_arrow = true
     selfObj._trail_spawner_id = nil
     selfObj._bubble_spawner_id = nil
@@ -1886,15 +2069,6 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                 XBows:show_damage_numbers(selfObj.object:get_pos(), desired_damage, selfObj._is_critical_hit, shooter)
             end
 
-            -- If target died or was removed from this hit, remove arrow immediately
-            if not pointed_thing.ref or (pointed_thing.ref.is_valid and not pointed_thing.ref:is_valid()) then
-                selfObj.object:remove()
-                return
-            end
-            if not pointed_thing.ref:get_luaentity() and not pointed_thing.ref:is_player() then
-                selfObj.object:remove()
-                return
-            end
             if pointed_thing.ref:get_hp() <= 0 then
                 selfObj.object:remove()
                 return
@@ -1928,8 +2102,9 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
             local local_dir_y = flight_dir.y
             local local_dir_z = -flight_dir.x * sin_y + flight_dir.z * cos_y
 
-            -- Offset slightly outward along flight path so dynamic mob meshes don't bury the arrow
-            local outward_offset = is_player and 0.04 or 0.20
+            -- Offset slightly outward along flight path so dynamic mob meshes don't bury the arrow.
+            -- For players, keep at 0 so arrow doesn't float away from the player mesh.
+            local outward_offset = is_player and 0.0 or 0.20
             local_x = local_x - (local_dir_x * outward_offset)
             local_y = local_y - (local_dir_y * outward_offset)
             local_z = local_z - (local_dir_z * outward_offset)
@@ -1961,6 +2136,8 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                 (local_z * 10) / vs_x
             )
 
+            local bone_name, bone_pos, bone_rot = XBows.calculate_impact_bone(target, position, rotation)
+
             ---`after` here prevents visual glitch when the arrow still shows as huge for a split second
             ---before the new calculated scale is applied
             core.after(0, function()
@@ -1970,9 +2147,9 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                 then
                     selfObj.object:set_attach(
                         target,
-                        '',
-                        position,
-                        rotation,
+                        bone_name,
+                        bone_pos,
+                        bone_rot,
                         true
                     )
                 end
@@ -1980,23 +2157,13 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
 
             selfObj._attached = true
             selfObj._attached_to.type = pointed_thing.type
-            selfObj._attached_to.pos = position
+            selfObj._attached_to.pos = bone_pos
+            selfObj._attached_bone = bone_name
 
             -- Cap attached arrows on entity across all arrow types
-            local arrow_children = {}
-            for _, child in ipairs(target:get_children()) do
-                local child_ent = child:get_luaentity()
-                if child_ent and (child_ent._is_arrow or (child_ent.name and child_ent.name:find('^x_bows:'))) then
-                    table.insert(arrow_children, child)
-                end
-            end
-            if #arrow_children > 5 then
-                local old_child = arrow_children[1]
-                local old_ent = old_child:get_luaentity()
-                if old_ent then
-                    XBowsEntityDef.cleanup(old_ent)
-                end
-                old_child:remove()
+            local arrow_children = XBows.get_attached_arrows(target)
+            while #arrow_children > 5 do
+                remove_arrow_entity(table.remove(arrow_children, 1))
             end
 
             if is_player then
@@ -3713,6 +3880,7 @@ function XBows.on_dieplayer(player, reason)
     XBows:reset_charged_bow(player, true)
     XBowsQuiver:close_quiver(player)
 end
+
 
 ---Cancel residual double-punch melee packet if the player just shot a bow within 0.25s
 ---@param player ObjectRef Target player
