@@ -10,11 +10,11 @@ Video: https://youtu.be/pItpltmUoa8
 
 * bow will force you sneak when loaded (optional dep. playerphysics)
 * loaded bow will slightly adjust the player FOV
-* bow uses minetest tool capabilities - if the bow is not loaded for long enough (time from last puch) the arrow will fly shorter range
+* bow uses Luanti tool capabilities - if the bow is not loaded for long enough (time from last punch) the arrow will fly shorter range
 * charged bow in inventory will discharge and give back the arrow when not selected
 * arrow uses raycast
 * arrow has chance of critical shots/hits (only on full punch interval)
-* arrow uses minetest damage calculation (including 3d_armor) for making damage (no hardcoded values)
+* arrow uses Luanti damage calculation (including 3d_armor) for making damage (no hardcoded values)
 * arrows stick to nodes, players and entitites
 * arrows remove them self from the world after some time
 * arrows remove them self if there are already too many arrows attached to node, player, entity
@@ -98,4 +98,4 @@ There are few indications on how to know when the bow shot arrow from quiver:
 
 ## Installation
 
-see: https://wiki.minetest.net/Installing_Mods
+see: https://wiki.luanti.org/Installing_Mods

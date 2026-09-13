@@ -2,8 +2,8 @@
     "type": "MOD",
     "title": "X Bows",
     "name": "x_bows",
-    "short_description": "Adds bow and arrows with API.",
-    "dev_state": "MAINTENANCE_ONLY",
+    "short_description": "Adds bows, arrows, and quivers with rich animations, ballistic flight physics, and API.",
+    "dev_state": "ACTIVELY_DEVELOPED",
     "tags": [
         "pvp",
         "shooter",
@@ -16,5 +16,6 @@
     "issue_tracker": "https://bitbucket.org/minetest_gamers/x_bows/issues?status=new&status=open",
     "forums": 26466,
     "video_url": "https://youtu.be/pItpltmUoa8",
-    "website": "https://bitbucket.org/minetest_gamers/x_bows/wiki/Home"
+    "website": "https://bitbucket.org/minetest_gamers/x_bows/wiki/Home",
+    "long_description": "# X Bows\n\nAdds versatile bows, quivers, and tiered arrows with realistic ballistic trajectory, dynamic particle trails, hit sounds, and a comprehensive developer API.\n\n## Features\n\n- **Realistic Ballistics & Trajectory**: Arrows follow parabolic arc physics with in-flight pitch rotation and water deceleration.\n- **Dynamic Charging & Criticals**: Charge curve scaling with full-draw audible click and chance for critical hit arrows (double damage with distinctive trails and sounds).\n- **Arrow Types**: Wood, Stone, Bronze, Steel, Mese, and Diamond arrow tiers.\n- **3D Quivers**: Equip quivers in dedicated inventory slots to boost arrow speed and damage; includes 3D model rendering on player back with `player_api` / `3d_armor` / `skinsdb`.\n- **Target Block**: Placeable target block that detects arrow strikes, outputs Mesecon signals, and cushions fall damage.\n- **Enchanting & Mod Integrations**: Full compatibility with `x_enchanting` (Infinity, Power, Punch, Unbreaking), `3d_armor`, `bones`, `deathstats`, `playerphysics`, and major inventory mods (`i3`, `unified_inventory`, `sfinv`).\n- **Developer API**: Easily register custom bows, quivers, arrows, and projectile entities with particle effects and custom hit handlers.\n"
 }
