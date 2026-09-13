@@ -77,7 +77,6 @@ XBows = {
         x_bows_enable_arrow_diamond= core.settings:get_bool('x_bows_enable_arrow_diamond', true)
     },
     charge_sound_after_job = {},
-    last_shot_time = {},
     fallback_quiver = not core.global_exists('sfinv')
         and not core.global_exists('unified_inventory')
         and not core.global_exists('i3')
@@ -989,10 +988,6 @@ end
 ---@return ItemStack
 function XBows.shoot(self, itemstack, user, pointed_thing)
     local time_shoot = core.get_us_time()
-    if user and user:is_player() then
-        self.last_shot_time = self.last_shot_time or {}
-        self.last_shot_time[user:get_player_name()] = time_shoot
-    end
     local meta = itemstack:get_meta()
     local time_load = tonumber(meta:get_string('time_load'))
     local tflp = (time_shoot - time_load) / 1000000
@@ -3937,10 +3932,6 @@ function XBows.on_leaveplayer(player)
     if XBows.player_bow_sneak then
         XBows.player_bow_sneak[player_name] = nil
     end
-
-    if XBows.last_shot_time then
-        XBows.last_shot_time[player_name] = nil
-    end
 end
 
 ---Cleanup player state on death
@@ -3980,23 +3971,5 @@ end
 function XBows.on_respawnplayer(player)
     if player and (not player.is_valid or player:is_valid()) then
         XBows.clear_attached_arrows(player)
-    end
-end
-
----Cancel residual double-punch melee packet if the player just shot a bow within 0.25s
----@param player ObjectRef Target player
----@param hitter ObjectRef Attacking player or entity
----@param time_from_last_punch number
----@param tool_capabilities table
----@param dir Vector
----@param damage number
----@return boolean|nil True to suppress punch
-function XBows.on_punchplayer(player, hitter, time_from_last_punch, tool_capabilities, dir, damage)
-    if hitter and hitter:is_player() and XBows.last_shot_time then
-        local attacker_name = hitter:get_player_name()
-        local last_shot = XBows.last_shot_time[attacker_name]
-        if last_shot and (core.get_us_time() - last_shot) < 250000 then
-            return true
-        end
     end
 end

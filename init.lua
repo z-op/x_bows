@@ -85,7 +85,6 @@ end)
 core.register_on_leaveplayer(XBows.on_leaveplayer)
 core.register_on_dieplayer(XBows.on_dieplayer)
 core.register_on_respawnplayer(XBows.on_respawnplayer)
-core.register_on_punchplayer(XBows.on_punchplayer)
 
 if XBows.settings.x_bows_show_3d_quiver and XBows.player_api then
     local model_name = 'x_bows_character.b3d'
