@@ -2573,8 +2573,7 @@ function XBows.register_entity(self, name, def)
         on_activate = def.on_activate,
         on_deactivate = def.on_deactivate,
         on_step = def.on_step,
-        on_punch = def.on_punch,
-        static_save = false
+        on_punch = def.on_punch
     })
 end
 
