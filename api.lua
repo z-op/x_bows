@@ -88,7 +88,8 @@ XBows.__index = XBows
 XBowsQuiver = {
     hud_item_ids = {},
     after_job = {},
-    quiver_empty_state = {}
+    quiver_empty_state = {},
+    active_quivers = {}
 }
 XBowsQuiver.__index = XBowsQuiver
 setmetatable(XBowsQuiver, XBows)
@@ -1102,6 +1103,10 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
     local sound_name = x_bows_registered_bow_charged_def.custom.sound_shoot
     if staticdata._is_critical_hit then
         sound_name = x_bows_registered_bow_charged_def.custom.sound_shoot_crit
+    end
+
+    if user and user:is_player() then
+        x_player_api.play_action(user, 'bow_shoot', true)
     end
 
     -- remove arrow meta to prevent multiple shots while waiting for async `after`
@@ -2581,6 +2586,78 @@ end
 --- QUIVER API
 ----
 
+core.register_entity('x_bows:quiver_entity', {
+    initial_properties = {
+        visual = 'mesh',
+        mesh = 'x_bows_quiver.obj',
+        textures = { 'x_bows_quiver_mesh.png' },
+        visual_size = { x = 1, y = 1, z = 1 },
+        collisionbox = { 0, 0, 0, 0, 0, 0 },
+        selectionbox = { 0, 0, 0, 0, 0, 0 },
+        pointable = false,
+        physical = false,
+        static_save = false,
+        glow = 0,
+        backface_culling = true,
+        shaded = true,
+    },
+    on_activate = function(self)
+        self.object:set_armor_groups({ immortal = 1 })
+    end,
+    on_punch = function()
+        return true
+    end,
+})
+
+---Get attachment position and rotation for a quiver entity based on model format
+---@param self XBowsQuiver
+---@param format? string Model format ('glb' or 'b3d')
+---@return Vector pos Attachment offset vector
+---@return Vector rot Attachment rotation vector in degrees
+function XBowsQuiver.get_attachment_transform(self, format)
+    local fmt = format or x_player_api.get_model_format()
+    if fmt == 'b3d' then
+        -- In B3D player models (character.b3d, 3d_armor_character.b3d), the 'Body' bone
+        -- has a 180° rotation around Y (quaternion (0, 0, 1, 0)) relative to glTF/GLB models.
+        -- We rotate by 180° around Y to cancel the bone's rotation and place the quiver squarely on the back.
+        return { x = 0, y = 0, z = 0 }, { x = 0, y = 180, z = 0 }
+    end
+    -- In glTF/GLB models (character.glb, 3d_armor_character.glb), the 'Body' bone rest
+    -- transform has identity rotation (0, 0, 0), so canonical relative offset (0, 0, 0) applies.
+    return { x = 0, y = 0, z = 0 }, { x = 0, y = 0, z = 0 }
+end
+
+---Attach a quiver entity to a player
+---@param self XBowsQuiver
+---@param entity ObjectRef
+---@param player ObjectRef
+function XBowsQuiver.attach_quiver_entity(self, entity, player)
+    if not entity or not entity:is_valid() or not player or not player:is_valid() or not player:is_player() then
+        return
+    end
+
+    local pos_glb, rot_glb = self:get_attachment_transform('glb')
+    local pos_b3d, rot_b3d = self:get_attachment_transform('b3d')
+
+    if not x_player_api.is_pure_native_b3d_active(player) then
+        local proxies = x_player_api.get_visual_proxies(player)
+        if proxies then
+            if x_player_api.get_model_format() ~= 'b3d' and proxies.glb and proxies.glb:is_valid() then
+                entity:set_attach(proxies.glb, 'Body', pos_glb, rot_glb, false)
+                entity:set_observers(x_player_api.get_modern_observers())
+                return
+            elseif proxies.b3d and proxies.b3d:is_valid() then
+                entity:set_attach(proxies.b3d, 'Body', pos_b3d, rot_b3d, false)
+                entity:set_observers(x_player_api.get_legacy_observers())
+                return
+            end
+        end
+    end
+
+    local pos, rot = self:get_attachment_transform()
+    entity:set_attach(player, 'Body', pos, rot, false)
+end
+
 ---Ensures a quiver stack has a unique quiver_id, generating one if missing.
 ---@param self XBowsQuiver
 ---@param stack ItemStack
@@ -3543,210 +3620,137 @@ function XBowsQuiver.ui_register_page(self)
     })
 end
 
+---Show 3D quiver entity on the player's back
+---@param self XBowsQuiver
+---@param player ObjectRef
+---@param props? { is_empty?: boolean }
 function XBowsQuiver.show_3d_quiver(self, player, props)
-    if not XBows.settings.x_bows_show_3d_quiver or not XBows.player_api then
+    if not XBows.settings.x_bows_show_3d_quiver or not player or not player:is_player() then
         return
     end
 
     local _props = props or {}
     local p_name = player:get_player_name()
-    local quiver_texture = 'x_bows_quiver_mesh.png'
-    local player_textures
+    local is_empty = _props.is_empty == true
+    local quiver_texture = is_empty and 'x_bows_quiver_empty_mesh.png' or 'x_bows_quiver_mesh.png'
 
-    if _props.is_empty then
-        quiver_texture = 'x_bows_quiver_empty_mesh.png'
+    local current = self.active_quivers[p_name]
+    local has_valid = false
+
+    if current then
+        if type(current) == 'table' then
+            for _, ent in pairs(current) do
+                if ent and ent:is_valid() then
+                    has_valid = true
+                    if self.quiver_empty_state[p_name] ~= is_empty then
+                        ent:set_properties({ textures = { quiver_texture } })
+                    end
+                end
+            end
+        elseif current and current:is_valid() then
+            has_valid = true
+            if self.quiver_empty_state[p_name] ~= is_empty then
+                current:set_properties({ textures = { quiver_texture } })
+            end
+        end
+
+        if has_valid then
+            if type(current) == 'table' then
+                local prx = not x_player_api.is_pure_native_b3d_active(player)
+                    and x_player_api.get_visual_proxies(player)
+                if current.glb and current.glb:is_valid() and prx and prx.glb and prx.glb:is_valid() then
+                    local pos_glb, rot_glb = self:get_attachment_transform('glb')
+                    current.glb:set_attach(prx.glb, 'Body', pos_glb, rot_glb, false)
+                end
+                if current.b3d and current.b3d:is_valid() and prx and prx.b3d and prx.b3d:is_valid() then
+                    local pos_b3d, rot_b3d = self:get_attachment_transform('b3d')
+                    current.b3d:set_attach(prx.b3d, 'Body', pos_b3d, rot_b3d, false)
+                end
+                if current.obj and current.obj:is_valid() then
+                    local pos_fb, rot_fb = self:get_attachment_transform()
+                    current.obj:set_attach(player, 'Body', pos_fb, rot_fb, false)
+                end
+            end
+            self.quiver_empty_state[p_name] = is_empty
+            return
+        end
     end
 
-    if self.skinsdb then
-        core.after(1, function(v_player)
-            if not v_player then
-                return
-            end
-
-            local textures = player_api.get_textures(v_player)
-
-            ---cleanup
-            for index, value in ipairs(textures) do
-                if value == 'x_bows_quiver_blank_mesh.png' or value == 'x_bows_quiver_mesh.png'
-                    or value == 'x_bows_quiver_empty_mesh.png'
-                then
-                    table.remove(textures, index)
-                end
-            end
-
-            table.insert(textures, quiver_texture)
-
-            player_textures = textures
-
-            if player_textures then
-                if _props.is_empty and not self.quiver_empty_state[v_player:get_player_name()] then
-                    self.quiver_empty_state[v_player:get_player_name()] = true
-                    player_api.set_textures(v_player, player_textures)
-                elseif not _props.is_empty and self.quiver_empty_state[v_player:get_player_name()] then
-                    self.quiver_empty_state[v_player:get_player_name()] = false
-                    player_api.set_textures(v_player, player_textures)
-                end
-            end
-        end, player)
-
+    local pos = player:get_pos()
+    if not pos then
         return
-    elseif self._3d_armor then
-        core.after(0.1, function(v_name)
-            local v_player = core.get_player_by_name(v_name)
-            if not v_player or not v_player:is_valid() then
-                return
+    end
+
+    local proxies = not x_player_api.is_pure_native_b3d_active(player)
+        and x_player_api.get_visual_proxies(player)
+
+    local quivers = {}
+
+    if proxies and (proxies.glb or proxies.b3d) then
+        if proxies.glb and proxies.glb:is_valid() then
+            local ent_glb = core.add_entity(pos, 'x_bows:quiver_entity')
+            if ent_glb then
+                local pos_glb, rot_glb = self:get_attachment_transform('glb')
+                ent_glb:set_properties({ textures = { quiver_texture } })
+                ent_glb:set_attach(proxies.glb, 'Body', pos_glb, rot_glb, false)
+                ent_glb:set_observers(x_player_api.get_modern_observers())
+                quivers.glb = ent_glb
             end
+        end
 
-            if not armor or not armor.textures or not armor.textures[v_name] then
-                return
+        if proxies.b3d and proxies.b3d:is_valid() then
+            local ent_b3d = core.add_entity(pos, 'x_bows:quiver_entity')
+            if ent_b3d then
+                local pos_b3d, rot_b3d = self:get_attachment_transform('b3d')
+                ent_b3d:set_properties({ textures = { quiver_texture } })
+                ent_b3d:set_attach(proxies.b3d, 'Body', pos_b3d, rot_b3d, false)
+                ent_b3d:set_observers(x_player_api.get_legacy_observers())
+                quivers.b3d = ent_b3d
             end
-
-            player_textures = {
-                armor.textures[v_name].skin,
-                armor.textures[v_name].armor,
-                armor.textures[v_name].wielditem,
-                quiver_texture
-            }
-
-            if _props.is_empty and not self.quiver_empty_state[v_name] then
-                self.quiver_empty_state[v_name] = true
-                player_api.set_textures(v_player, player_textures)
-            elseif not _props.is_empty and self.quiver_empty_state[v_name] then
-                self.quiver_empty_state[v_name] = false
-                player_api.set_textures(v_player, player_textures)
-            end
-        end, p_name)
-
-        return
-    elseif self.u_skins then
-        local u_skin_texture = u_skins.u_skins[p_name]
-
-        player_textures = {
-            u_skin_texture .. '.png',
-            quiver_texture
-        }
-    elseif self.wardrobe and wardrobe.playerSkins and wardrobe.playerSkins[p_name] then
-        player_textures = {
-            wardrobe.playerSkins[p_name],
-            quiver_texture
-        }
+        end
     else
-        local textures = player_api.get_textures(player)
-
-        ---cleanup
-        for index, value in ipairs(textures) do
-            if value == 'x_bows_quiver_blank_mesh.png' or value == 'x_bows_quiver_mesh.png'
-                or value == 'x_bows_quiver_empty_mesh.png'
-            then
-                table.remove(textures, index)
-            end
-        end
-
-        table.insert(textures, quiver_texture)
-
-        player_textures = textures
-    end
-
-    if player_textures then
-        if _props.is_empty and not self.quiver_empty_state[player:get_player_name()] then
-            self.quiver_empty_state[player:get_player_name()] = true
-            player_api.set_textures(player, player_textures)
-        elseif not _props.is_empty and self.quiver_empty_state[player:get_player_name()] then
-            self.quiver_empty_state[player:get_player_name()] = false
-            player_api.set_textures(player, player_textures)
+        local ent_obj = core.add_entity(pos, 'x_bows:quiver_entity')
+        if ent_obj then
+            local pos_fb, rot_fb = self:get_attachment_transform()
+            ent_obj:set_properties({ textures = { quiver_texture } })
+            ent_obj:set_attach(player, 'Body', pos_fb, rot_fb, false)
+            quivers.obj = ent_obj
         end
     end
+
+    self.active_quivers[p_name] = quivers
+    self.quiver_empty_state[p_name] = is_empty
 end
 
+---Hide/remove 3D quiver entity from the player's back
+---@param self XBowsQuiver
+---@param player ObjectRef|string
 function XBowsQuiver.hide_3d_quiver(self, player)
-    if not XBows.settings.x_bows_show_3d_quiver or not XBows.player_api then
+    if not player then
         return
     end
 
-    local p_name = player:get_player_name()
-    local player_textures
+    local p_name = type(player) == 'string' and player or player:get_player_name()
+    if not p_name or p_name == '' then
+        return
+    end
 
-    if self.skinsdb then
-        core.after(1, function(v_name)
-            local v_player = core.get_player_by_name(v_name)
-            if not v_player then
-                return
-            end
-
-            local textures = player_api.get_textures(v_player)
-
-            ---cleanup
-            for index, value in ipairs(textures) do
-                if value == 'x_bows_quiver_mesh.png' or value == 'x_bows_quiver_blank_mesh.png'
-                    or value == 'x_bows_quiver_empty_mesh.png'
-                then
-                    table.remove(textures, index)
+    if self.active_quivers and self.active_quivers[p_name] then
+        local current = self.active_quivers[p_name]
+        if type(current) == 'table' then
+            for _, ent in pairs(current) do
+                if ent and ent:is_valid() then
+                    ent:remove()
                 end
             end
-
-            table.insert(textures, 'x_bows_quiver_blank_mesh.png')
-
-            player_textures = textures
-
-            if player_textures then
-                player_api.set_textures(v_player, player_textures)
-            end
-        end, p_name)
-
-        return
-    elseif self._3d_armor then
-        core.after(0.1, function(v_name)
-            local v_player = core.get_player_by_name(v_name)
-            if not v_player or not v_player:is_valid() then
-                return
-            end
-
-            if not armor or not armor.textures or not armor.textures[v_name] then
-                return
-            end
-
-            player_textures = {
-                armor.textures[v_name].skin,
-                armor.textures[v_name].armor,
-                armor.textures[v_name].wielditem,
-                'x_bows_quiver_blank_mesh.png'
-            }
-
-            player_api.set_textures(v_player, player_textures)
-        end, p_name)
-
-        return
-    elseif self.u_skins then
-        local u_skin_texture = u_skins.u_skins[p_name]
-
-        player_textures = {
-            u_skin_texture .. '.png',
-            'x_bows_quiver_blank_mesh.png'
-        }
-    elseif self.wardrobe and wardrobe.playerSkins and wardrobe.playerSkins[p_name] then
-        player_textures = {
-            wardrobe.playerSkins[p_name],
-            'x_bows_quiver_blank_mesh.png'
-        }
-    else
-        local textures = player_api.get_textures(player)
-
-        ---cleanup
-        for index, value in ipairs(textures) do
-            if value == 'x_bows_quiver_mesh.png' or value == 'x_bows_quiver_blank_mesh.png'
-                or value == 'x_bows_quiver_empty_mesh.png'
-            then
-                table.remove(textures, index)
-            end
+        elseif current and current:is_valid() then
+            current:remove()
         end
-
-        table.insert(textures, 'x_bows_quiver_blank_mesh.png')
-
-        player_textures = textures
+        self.active_quivers[p_name] = nil
     end
 
-    if player_textures then
-        player_api.set_textures(player, player_textures)
+    if self.quiver_empty_state then
+        self.quiver_empty_state[p_name] = nil
     end
 end
 
@@ -3899,6 +3903,7 @@ function XBows.on_leaveplayer(player)
 
     XBows:reset_charged_bow(player, true)
     XBowsQuiver:close_quiver(player)
+    XBowsQuiver:hide_3d_quiver(player)
 
     local player_name = player:get_player_name()
 
@@ -3941,6 +3946,8 @@ function XBows.on_dieplayer(player, reason)
         return
     end
 
+    XBowsQuiver:hide_3d_quiver(player)
+
     local player_name = player:get_player_name()
 
     -- Reset aiming physics, FOV zoom, and sneak state if aiming on death
@@ -3968,7 +3975,12 @@ end
 ---Cleanup attached arrows on respawn
 ---@param player ObjectRef
 function XBows.on_respawnplayer(player)
-    if player and (not player.is_valid or player:is_valid()) then
+    if player and player:is_valid() then
         XBows.clear_attached_arrows(player)
+
+        local quiver_stack = player:get_inventory():get_stack('x_bows:quiver_inv', 1)
+        if quiver_stack and not quiver_stack:is_empty() then
+            XBowsQuiver:init_quiver_in_slot(player, player:get_inventory(), 'x_bows:quiver_inv', 1)
+        end
     end
 end

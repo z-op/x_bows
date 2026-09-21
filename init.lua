@@ -30,6 +30,7 @@ dofile(path .. '/items.lua')
 dofile(path .. '/privileges.lua')
 dofile(path .. '/mod_support_bones.lua')
 dofile(path .. '/mod_support_deathstats.lua')
+dofile(path .. '/mod_support_x_player_api.lua')
 
 if XBows.i3 then
     XBowsQuiver:i3_register_page()
@@ -55,17 +56,6 @@ core.register_on_joinplayer(function(player)
         player_meta:set_string('x_bows_show_damage_numbers', 'false')
     end
 
-    if XBows.settings.x_bows_show_3d_quiver and XBows.player_api then
-        ---Order matters here
-        if XBows.skinsdb then
-            player_api.set_model(player, 'skinsdb_3d_armor_character_5.b3d')
-        elseif XBows._3d_armor then
-            player_api.set_model(player, 'x_bows_3d_armor_character.b3d')
-        else
-            player_api.set_model(player, 'x_bows_character.b3d')
-        end
-    end
-
     inv_quiver:set_size('x_bows:quiver_inv', 1 * 1)
     inv_arrow:set_size('x_bows:arrow_inv', 1 * 1)
 
@@ -73,6 +63,15 @@ core.register_on_joinplayer(function(player)
 
     if quiver_stack and not quiver_stack:is_empty() then
         XBowsQuiver:init_quiver_in_slot(player, player:get_inventory(), 'x_bows:quiver_inv', 1)
+        core.after(0.5, function(name)
+            local p = core.get_player_by_name(name)
+            if p and p:is_valid() then
+                local stack = p:get_inventory():get_stack('x_bows:quiver_inv', 1)
+                if stack and not stack:is_empty() then
+                    XBowsQuiver:init_quiver_in_slot(p, p:get_inventory(), 'x_bows:quiver_inv', 1)
+                end
+            end
+        end, player:get_player_name())
     else
         ---set model textures
         XBowsQuiver:hide_3d_quiver(player)
@@ -85,37 +84,6 @@ end)
 core.register_on_leaveplayer(XBows.on_leaveplayer)
 core.register_on_dieplayer(XBows.on_dieplayer)
 core.register_on_respawnplayer(XBows.on_respawnplayer)
-
-if XBows.settings.x_bows_show_3d_quiver and XBows.player_api then
-    local model_name = 'x_bows_character.b3d'
-
-    if XBows.skinsdb then
-        ---skinsdb
-        model_name = 'skinsdb_3d_armor_character_5.b3d'
-    elseif XBows._3d_armor then
-        ---3d armor
-        model_name = 'x_bows_3d_armor_character.b3d'
-    end
-
-    player_api.register_model(model_name, {
-        animation_speed = 30,
-        textures = { 'character.png' },
-        animations = {
-            -- Standard animations.
-            stand = { x = 0, y = 79 },
-            lay = { x = 162, y = 166, eye_height = 0.3, override_local = true,
-            collisionbox = { -0.6, 0.0, -0.6, 0.6, 0.3, 0.6 } },
-            walk = { x = 168, y = 187 },
-            mine = { x = 189, y = 198 },
-            walk_mine = { x = 200, y = 219 },
-            sit = { x = 81, y = 160, eye_height = 0.8, override_local = true,
-            collisionbox = { -0.3, 0.0, -0.3, 0.3, 1.0, 0.3 } }
-        },
-        collisionbox = { -0.3, 0.0, -0.3, 0.3, 1.7, 0.3 },
-        stepheight = 0.6,
-        eye_height = 1.47
-    })
-end
 
 ---formspec callbacks
 core.register_allow_player_inventory_action(function(player, action, inventory, inventory_info)
