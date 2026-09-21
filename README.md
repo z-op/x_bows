@@ -102,7 +102,7 @@ x_bows_attach_arrows_to_entities = true
 x_bows_show_damage_numbers = false
 
 # Show 3D quiver model on player back in 3rd person view
-x_bows_show_3d_quiver = false
+x_bows_show_3d_quiver = true
 
 # Toggle individual arrow tiers and their crafting recipes
 x_bows_enable_arrow_wood = true
