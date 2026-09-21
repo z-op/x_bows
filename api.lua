@@ -1367,7 +1367,7 @@ end
 ---@return Vector bone_pos Local position in bone's reference frame
 ---@return table bone_rot Local rotation in bone's reference frame
 function XBows.calculate_impact_bone(target, position, rotation)
-    if not target or (target.is_valid and not target:is_valid()) or not position or not rotation then
+    if not target or not target:is_valid() or not position or not rotation then
         return '', position or vector.new(0, 0, 0), rotation or { x = 0, y = 0, z = 0 }
     end
 
@@ -1375,7 +1375,7 @@ function XBows.calculate_impact_bone(target, position, rotation)
     if target:is_player() then
         is_humanoid = true
     else
-        local props = target.get_properties and target:get_properties()
+        local props = target:get_properties()
         local mesh = props and props.mesh
         if mesh and type(mesh) == 'string' then
             if mesh == 'character.b3d' or mesh:find('^character.*%.b3d$')
@@ -1428,7 +1428,7 @@ function XBows.calculate_impact_bone(target, position, rotation)
             }
         end
     else
-        -- 6.5 <= y < 12.5
+        -- Mid-torso and arm vertical span
         if x > 2.0 then
             bone_name = 'Arm_Right'
             bone_pos = vector.new(3.15 - x, 12.0 - y, z)
@@ -1474,7 +1474,7 @@ end
 ---@param target ObjectRef
 ---@return table List of ObjectRef arrow children
 function XBows.get_attached_arrows(target)
-    if not target or (target.is_valid and not target:is_valid()) then
+    if not target or not target:is_valid() then
         return {}
     end
     if not target.get_children then
@@ -1486,8 +1486,8 @@ function XBows.get_attached_arrows(target)
         return {}
     end
     for _, child in ipairs(children) do
-        if child and (not child.is_valid or child:is_valid()) then
-            local child_ent = child.get_luaentity and child:get_luaentity()
+        if child and child:is_valid() then
+            local child_ent = child:get_luaentity()
             if child_ent and (child_ent._is_arrow or (child_ent.name and child_ent.name:find('^x_bows:'))) then
                 table.insert(arrow_children, child)
             end
@@ -1499,14 +1499,12 @@ end
 ---Safely cleanup and remove an attached arrow entity
 ---@param arrow_obj ObjectRef
 local function remove_arrow_entity(arrow_obj)
-    if arrow_obj and (not arrow_obj.is_valid or arrow_obj:is_valid()) then
-        local ent = arrow_obj.get_luaentity and arrow_obj:get_luaentity()
+    if arrow_obj and arrow_obj:is_valid() then
+        local ent = arrow_obj:get_luaentity()
         if ent and XBowsEntityDef and XBowsEntityDef.cleanup then
             XBowsEntityDef.cleanup(ent)
         end
-        if arrow_obj.remove then
-            arrow_obj:remove()
-        end
+        arrow_obj:remove()
     end
 end
 
@@ -1515,10 +1513,10 @@ end
 ---@param corpse_obj ObjectRef
 ---@return number count Number of arrows transferred
 function XBows.transfer_arrows_to_corpse(source_player, corpse_obj)
-    if not source_player or (source_player.is_valid and not source_player:is_valid()) then
+    if not source_player or not source_player:is_valid() then
         return 0
     end
-    if not corpse_obj or (corpse_obj.is_valid and not corpse_obj:is_valid()) then
+    if not corpse_obj or not corpse_obj:is_valid() then
         return 0
     end
 
@@ -1526,7 +1524,7 @@ function XBows.transfer_arrows_to_corpse(source_player, corpse_obj)
     local count = 0
     if #arrows > 0 then
         for _, arrow in ipairs(arrows) do
-            if arrow and (not arrow.is_valid or arrow:is_valid()) and arrow.get_attach and arrow.set_attach then
+            if arrow and arrow:is_valid() then
                 local _, bone, pos, rot = arrow:get_attach()
                 bone = bone or ''
                 pos = pos or vector.new(0, 0, 0)
@@ -1768,7 +1766,7 @@ end
 ---@param shooter_name string|nil
 ---@return boolean
 function XBows.is_valid_player_or_entity(self, object, shooter_name)
-    if not object or (object.is_valid and not object:is_valid()) then
+    if not object or not object:is_valid() then
         return false
     end
 
@@ -1861,7 +1859,7 @@ function XBowsEntityDef.on_death(self, selfObj, killer)
         return
     end
 
-    local drop_pos = (selfObj.object and (not selfObj.object.is_valid or selfObj.object:is_valid()) and selfObj.object:get_pos()) or selfObj._old_pos
+    local drop_pos = (selfObj.object and selfObj.object:is_valid() and selfObj.object:get_pos()) or selfObj._old_pos
     if drop_pos then
         core.item_drop(ItemStack(selfObj._arrow_name), nil, vector.round(drop_pos))
     end
@@ -1876,7 +1874,7 @@ end
 function XBowsEntityDef.on_step(self, selfObj, dtime)
     selfObj._step_count = selfObj._step_count + 1
 
-    -- 1. Initialize velocity, acceleration, yaw, and particle trail on step 1
+    -- Initialize velocity, acceleration, yaw, and particle trail on step 1
     if selfObj._step_count == 1 then
         selfObj.object:set_velocity(vector.multiply(selfObj._player_look_dir, selfObj._strength))
         selfObj.object:set_acceleration({ x = selfObj._acc_x, y = selfObj._acc_y, z = selfObj._acc_z })
@@ -1901,7 +1899,7 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
         end
     end
 
-    -- 2. Attached arrow processing (EARLY RETURN: Zero raycasts or physics overhead when stuck)
+    -- Attached arrow processing (early return: zero raycasts or physics overhead when stuck)
     if selfObj._attached then
         selfObj._lifetimer = selfObj._lifetimer - dtime
         if selfObj._lifetimer <= 0 then
@@ -1940,7 +1938,7 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
         return
     end
 
-    -- 3. In-flight position and lifetime checks
+    -- In-flight position and lifetime checks
     local pos = selfObj.object:get_pos()
     if not pos then
         XBowsEntityDef.cleanup(selfObj)
@@ -1957,7 +1955,7 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
 
     selfObj._old_pos = selfObj._old_pos or pos
 
-    -- 4. In-flight pitch adjustment
+    -- In-flight pitch adjustment
     local velocity = selfObj.object:get_velocity()
     if velocity then
         local v_rotation = selfObj.object:get_rotation()
@@ -1971,7 +1969,7 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
         })
     end
 
-    -- 5. Flyby sound for near misses (runs in open air outside collision loop, throttled to every 2 steps)
+    -- Flyby sound for near misses (runs in open air outside collision loop, throttled to every 2 steps)
     if selfObj._step_count % 2 == 0 then
         for _, object in ipairs(core.get_objects_inside_radius(pos, 5)) do
             if object:is_player()
@@ -1997,7 +1995,7 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
         end
     end
 
-    -- 6. Raycast Collision Detection (using clean for pt in ray iterator)
+    -- Raycast collision detection (using clean for pt in ray iterator)
     local ray = core.raycast(selfObj._old_pos, pos, true, true)
     local hit = false
     local in_liquid = false
@@ -2235,8 +2233,8 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
             ---`after` here prevents visual glitch when the arrow still shows as huge for a split second
             ---before the new calculated scale is applied
             core.after(0, function()
-                if selfObj.object and (not selfObj.object.is_valid or selfObj.object:is_valid())
-                    and target and (not target.is_valid or target:is_valid())
+                if selfObj.object and selfObj.object:is_valid()
+                    and target and target:is_valid()
                     and selfObj.object:get_pos() and target:get_pos()
                 then
                     selfObj.object:set_attach(
@@ -3182,10 +3180,10 @@ function XBowsQuiver.get_formspec(self, name)
         'box[0,0;10.75,7.4;#101010]',
         'spacing[0.25,0.25]',
 
-        -- 1. Sleek dark mode theme for inventory slots and hover states
+        -- Sleek dark mode theme for inventory slots and hover states
         'listcolors[#1a1a1a;#2c2c2c;#333333;#0d0d0d;#ffffff]',
 
-        -- 2. Quiver container (3 slots, centered horizontally)
+        -- Quiver container (3 slots, centered horizontally)
         'container[3.625,0.5]',
     }
 
@@ -3201,7 +3199,7 @@ function XBowsQuiver.get_formspec(self, name)
     formspec[#formspec + 1] = 'list[detached:' .. name .. ';main;0,0;3,1;]'
     formspec[#formspec + 1] = 'container_end[]'
 
-    -- 3. Full player inventory container (8 columns x 4 rows)
+    -- Full player inventory container (8 columns x 4 rows)
     formspec[#formspec + 1] = 'container[0.5,1.9]'
 
     --- Main storage inventory (24 slots: rows 2-4, slots 9 to 32)
@@ -3214,7 +3212,7 @@ function XBowsQuiver.get_formspec(self, name)
     formspec[#formspec + 1] = 'list[current_player;main;0,3.85;8,1;0]'
     formspec[#formspec + 1] = 'container_end[]'
 
-    -- 4. Shift-click rings between quiver and player inventory
+    -- Shift-click rings between quiver and player inventory
     formspec[#formspec + 1] = 'listring[detached:' .. name .. ';main]'
     formspec[#formspec + 1] = 'listring[current_player;main]'
 

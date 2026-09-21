@@ -276,4 +276,4 @@ end)
 
 local mod_end_time = (core.get_us_time() - mod_start_time) / 1000000
 
-print('[Mod] x_bows loaded.. [' .. mod_end_time .. 's]')
+core.log('action', '[x_bows] loaded in ' .. mod_end_time .. 's')

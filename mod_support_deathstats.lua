@@ -21,17 +21,17 @@ core.register_on_mods_loaded(function()
         return
     end
 
-    -- Tier 2 post-tick catch-up: transfers any arrows that attached via core.after(0)
+    -- Post-tick catch-up: transfers any arrows that attached via core.after(0)
     -- (e.g. fatal killing blow arrow) to the spawned corpse entity
     core.register_on_dieplayer(function(player)
-        local player_name = player and (not player.is_valid or player:is_valid()) and player:get_player_name()
+        local player_name = player and player:is_valid() and player:get_player_name()
         if not player_name or player_name == '' then
             return
         end
 
         core.after(0, function(name)
             local v_player = core.get_player_by_name(name)
-            if not v_player or (v_player.is_valid and not v_player:is_valid()) then
+            if not v_player or not v_player:is_valid() then
                 return
             end
             local ds = rawget(_G, 'deathstats')
@@ -46,7 +46,7 @@ core.register_on_mods_loaded(function()
                 corpse = ds.player_camera_data[name].corpse
             end
 
-            if corpse and (not corpse.is_valid or corpse:is_valid()) then
+            if corpse and corpse:is_valid() then
                 XBows.transfer_arrows_to_corpse(v_player, corpse)
             end
         end, player_name)

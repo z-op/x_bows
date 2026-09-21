@@ -460,7 +460,7 @@ GNU Lesser General Public License v2.1 or later
 
 ### Textures
 
-**CC-BY-SA-4.0, Pixel Perfection by XSSheep**, https://minecraft.curseforge.com/projects/pixel-perfection-freshly-updated
+**CC-BY-SA-4.0, Pixel Perfection by XSSheep**, https://www.curseforge.com/projects/pixel-perfection-freshly-updated
 
 - x_bows_arrow_particle.png
 - x_bows_bubble.png
@@ -479,7 +479,6 @@ GNU Lesser General Public License v2.1 or later
 - x_bows_arrow_mesh.png
 - x_bows_quiver_mesh.png
 - x_bows_quiver_empty_mesh.png
-- x_bows_quiver_blank_mesh.png
 - x_bows_quiver_slot.png
 - x_bows_dmg_0.png
 - x_bows_dmg_1.png
@@ -557,15 +556,4 @@ GNU Lesser General Public License v2.1 or later
 - x_bows_arrow.b3d
 - x_bows_arrow.blend
 - x_bows_quiver.blend
-
-**Original model by MirceaKitsune (CC BY-SA 3.0).**
-**Various alterations and fixes by kilbith, sofar, xunto, Rogier-5, TeTpaAka, Desour, stujones11, An0n3m0us (CC BY-SA 3.0):**
-
-Modified by SaKeL (added quiver):
-
-- x_bows_3d_armor_character.b3d
-- x_bows_3d_armor_character.blend
-- x_bows_character.b3d
-- x_bows_character.blend
-- skinsdb_3d_armor_character_5.b3d
-- skinsdb_3d_armor_character_5.blend
+- x_bows_quiver.obj

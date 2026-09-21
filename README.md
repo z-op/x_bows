@@ -172,9 +172,9 @@ XBows:register_quiver("quiver_elven", {
 - **Damage & Armor**: Native integration with Luanti Game damage mechanics and `3d_armor`.
 - **Combat & Death Tracking**: Full damage attribution and corpse arrow transfer with `deathstats`.
 - **Inventory Management**: Built-in tabs and detached inventory synchronization for `i3`, `unified_inventory`, and `sfinv`.
-- **Player Models & Skins**: 3D back-quiver support for `player_api`, `3d_armor`, `skinsdb`, `simple_skins`, `u_skins`, and `wardrobe`.
+- **Player Models & Skins**: 3D back-quiver support for `player_api`, `x_player_api`, `3d_armor`, `skinsdb`, `simple_skins`, `u_skins`, and `wardrobe`.
 - **Locomotion & Sneak**: Movement throttling while drawing via `playerphysics`, `player_monoids`, and `pova`.
-- **Automation & Redstone**: Mesecons strike activation with `mesecons`.
+- **Automation & Circuitry**: Mesecons strike activation with `mesecons`.
 - **Enchanting**: Full enchantment compatibility with `x_enchanting`.
 
 ---
