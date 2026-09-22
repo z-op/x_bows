@@ -988,16 +988,27 @@ end
 ---@param pointed_thing? PointedThingDef
 ---@return ItemStack
 function XBows.shoot(self, itemstack, user, pointed_thing)
-    local time_shoot = core.get_us_time()
     local meta = itemstack:get_meta()
-    local time_load = tonumber(meta:get_string('time_load'))
-    local tflp = (time_shoot - time_load) / 1000000
+    local arrow_raw = meta:get_string('arrow_itemstack_string')
+    if not arrow_raw or arrow_raw == '' then
+        return itemstack
+    end
+
+    local arrow_data = core.deserialize(arrow_raw)
+    if not arrow_data then
+        return itemstack
+    end
+
     ---@type ItemStack
-    local arrow_itemstack = ItemStack(core.deserialize(meta:get_string('arrow_itemstack_string')))
+    local arrow_itemstack = ItemStack(arrow_data)
 
     if arrow_itemstack:is_empty() then
         return itemstack
     end
+
+    local time_shoot = core.get_us_time()
+    local time_load = tonumber(meta:get_string('time_load'))
+    local tflp = time_load and ((time_shoot - time_load) / 1000000) or 1.0
 
     local arrow_itemstack_meta = arrow_itemstack:get_meta()
     local arrow_name = arrow_itemstack:get_name()
@@ -1043,6 +1054,9 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
     local bow_name_charged = itemstack:get_name()
     ---Bow
     local x_bows_registered_bow_charged_def = self.registered_bows[bow_name_charged]
+    if not x_bows_registered_bow_charged_def or not x_bows_registered_bow_charged_def.custom then
+        return itemstack
+    end
     local bow_name = x_bows_registered_bow_charged_def.custom.name
     local uses = x_bows_registered_bow_charged_def.custom.uses
     local crit_chance = x_bows_registered_bow_charged_def.custom.crit_chance
