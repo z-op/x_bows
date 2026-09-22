@@ -8,7 +8,7 @@
     version 2.1 of the License, or (at your option) any later version.
 --]]
 
-if not core.get_modpath('x_player_api') or not x_player_api then
+if not XBows.x_player_api or not x_player_api then
     return
 end
 

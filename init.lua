@@ -30,7 +30,9 @@ dofile(path .. '/items.lua')
 dofile(path .. '/privileges.lua')
 dofile(path .. '/mod_support_bones.lua')
 dofile(path .. '/mod_support_deathstats.lua')
-dofile(path .. '/mod_support_x_player_api.lua')
+if XBows.x_player_api then
+    dofile(path .. '/mod_support_x_player_api.lua')
+end
 
 if XBows.i3 then
     XBowsQuiver:i3_register_page()

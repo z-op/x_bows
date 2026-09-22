@@ -56,6 +56,7 @@ XBows = {
     _3d_armor = core.get_modpath('3d_armor'),
     skinsdb = core.get_modpath('skinsdb'),
     player_api = core.get_modpath('player_api'),
+    x_player_api = core.get_modpath('x_player_api'),
     x_enchanting = core.get_modpath('x_enchanting'),
     registered_bows = {},
     registered_arrows = {},
@@ -1119,7 +1120,7 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
         sound_name = x_bows_registered_bow_charged_def.custom.sound_shoot_crit
     end
 
-    if user and user:is_player() then
+    if user and user:is_player() and XBows.x_player_api then
         x_player_api.play_action(user, 'bow_shoot', true)
     end
 
@@ -2627,7 +2628,7 @@ core.register_entity('x_bows:quiver_entity', {
 ---@return Vector pos Attachment offset vector
 ---@return Vector rot Attachment rotation vector in degrees
 function XBowsQuiver.get_attachment_transform(self, format)
-    local fmt = format or x_player_api.get_model_format()
+    local fmt = format or (XBows.x_player_api and x_player_api.get_model_format()) or 'b3d'
     if fmt == 'b3d' then
         -- In B3D player models (character.b3d, 3d_armor_character.b3d), the 'Body' bone
         -- has a 180° rotation around Y (quaternion (0, 0, 1, 0)) relative to glTF/GLB models.
@@ -2651,7 +2652,7 @@ function XBowsQuiver.attach_quiver_entity(self, entity, player)
     local pos_glb, rot_glb = self:get_attachment_transform('glb')
     local pos_b3d, rot_b3d = self:get_attachment_transform('b3d')
 
-    if not x_player_api.is_pure_native_b3d_active(player) then
+    if XBows.x_player_api and not x_player_api.is_pure_native_b3d_active(player) then
         local proxies = x_player_api.get_visual_proxies(player)
         if proxies then
             if x_player_api.get_model_format() ~= 'b3d' and proxies.glb and proxies.glb:is_valid() then
@@ -3668,7 +3669,7 @@ function XBowsQuiver.show_3d_quiver(self, player, props)
 
         if has_valid then
             if type(current) == 'table' then
-                local prx = not x_player_api.is_pure_native_b3d_active(player)
+                local prx = XBows.x_player_api and not x_player_api.is_pure_native_b3d_active(player)
                     and x_player_api.get_visual_proxies(player)
                 if current.glb and current.glb:is_valid() and prx and prx.glb and prx.glb:is_valid() then
                     local pos_glb, rot_glb = self:get_attachment_transform('glb')
@@ -3693,7 +3694,7 @@ function XBowsQuiver.show_3d_quiver(self, player, props)
         return
     end
 
-    local proxies = not x_player_api.is_pure_native_b3d_active(player)
+    local proxies = XBows.x_player_api and not x_player_api.is_pure_native_b3d_active(player)
         and x_player_api.get_visual_proxies(player)
 
     local quivers = {}
