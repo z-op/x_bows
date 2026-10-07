@@ -1138,40 +1138,23 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
         self.charge_sound_after_job[player_name] = {}
     end
 
-    ---stop punching close objects/nodes when shooting
-    local function revert_bow_after_shot(step)
-        local player = core.get_player_by_name(player_name)
-        if not player or not player:is_valid() then
-            return
+    -- Reset aiming physics, FOV zoom, and sneak state
+    if user and user:is_player() and XBows.player_bow_sneak and XBows.player_bow_sneak[player_name] and XBows.player_bow_sneak[player_name].sneak then
+        if XBows.playerphysics then
+            playerphysics.remove_physics_factor(user, 'speed', 'x_bows:bow_charged_speed')
+        elseif XBows.player_monoids then
+            player_monoids.speed:del_change(user, 'x_bows:bow_charged_speed')
+        elseif XBows.pova then
+            pova.del_override(player_name, 'x_bows:bow_charged_speed')
+            pova.do_override(user)
         end
-
-        step = (step or 0) + 1
-        local controls = player:get_player_control()
-
-        -- If player is still holding LMB/dig, wait until they release it
-        -- because charged bow has range=0 and cannot melee punch close objects/nodes.
-        -- Once released (or after fallback max timeout), safely revert to uncharged bow.
-        if controls and (controls.LMB or controls.dig) and step < 16 then
-            core.after(0.05, revert_bow_after_shot, step)
-            return
-        end
-
-        local wield_item = player:get_wielded_item()
-        local current_name = wield_item:get_name()
-
-        if wield_item:get_count() > 0
-            and (current_name == bow_name .. '_charged' or current_name == bow_name .. '_semi_charged')
-        then
-            local new_stack = ItemStack(wield_item)
-            new_stack:set_name(bow_name)
-
-            XBows:set_wielditem_images(new_stack, bow_name)
-
-            player:set_wielded_item(new_stack, true)
-        end
+        XBows.player_bow_sneak[player_name].sneak = false
+        user:set_fov(0, true, 0.4)
     end
 
-    core.after(0.15, revert_bow_after_shot)
+    -- Revert itemstack to uncharged bow before applying wear
+    itemstack:set_name(bow_name)
+    XBows:set_wielditem_images(itemstack, bow_name)
 
     local player_pos = user:get_pos()
     local obj = core.add_entity(
@@ -1197,7 +1180,7 @@ function XBows.shoot(self, itemstack, user, pointed_thing)
         pitch = math.random(7, 13) / 10,
     }, true)
 
-    if not self:is_creative(user:get_player_name()) then
+    if not is_creative_user then
         local final_uses = uses
         if x_enchanting and x_enchanting.unbreaking and x_enchanting.unbreaking.value > 0 then
             final_uses = uses + (uses * (x_enchanting.unbreaking.value / 100.0))
