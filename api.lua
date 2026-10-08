@@ -1360,6 +1360,115 @@ end
 ---Calculate the appropriate bone, local position, and local rotation for arrow impact on humanoid targets
 ---@param target ObjectRef
 ---@param position Vector Local position in target's root reference frame (model units, 1 node = 10 units)
+---Check if a target possesses a named bone via humanoid player checks, target bone positions, or the Layer 1 Lua bones contract
+---@param target ObjectRef
+---@param bone_name string
+---@return boolean
+local function target_has_bone(target, bone_name)
+    if not target or not target:is_valid() then
+        return false
+    end
+
+    -- 1. Connected players are standard humanoid b3d models
+    if target:is_player() then
+        return true
+    end
+
+    -- 2. Layer 1: Format-Agnostic Lua Contract (ent.bones or def.bones)
+    -- Supports set { BoneName = true } or array { "BoneName", ... }
+    local ent = target.get_luaentity and target:get_luaentity()
+    if ent then
+        local bones = ent.bones
+        if not bones and ent.name and core.registered_entities[ent.name] then
+            bones = core.registered_entities[ent.name].bones
+        end
+
+        if type(bones) == 'table' then
+            -- Set lookup
+            if bones[bone_name] then
+                return true
+            end
+            -- Array lookup
+            for i = 1, #bones do
+                if bones[i] == bone_name then
+                    return true
+                end
+            end
+            -- If bones table exists on entity/def but does not have bone_name, return false
+            return false
+        end
+    end
+
+    -- 3. Known humanoid character meshes
+    local props = target.get_properties and target:get_properties()
+    local mesh = props and props.mesh
+    if mesh and type(mesh) == 'string' then
+        if mesh == 'character.b3d' or mesh:find('^character.*%.b3d$')
+            or mesh:find('3d_armor.*%.b3d$') or mesh:find('skinsdb.*%.b3d$')
+            or mesh:find('x_bows.*character.*%.b3d$') then
+            -- If target provides get_bone_position, verify it
+            if target.get_bone_position then
+                local bpos = target:get_bone_position(bone_name)
+                return bpos ~= nil
+            end
+            return true
+        end
+    end
+
+    return false
+end
+
+---Registry for custom mesh-specific bone profiles (empty by default, decoupled from mob mods)
+XBows.registered_bone_profiles = {}
+XBows.model_bone_profiles = XBows.registered_bone_profiles
+
+---Register a custom bone profile for a specific mesh filename or pattern
+---@param mesh_name string Mesh filename or pattern (e.g. "dragon.glb")
+---@param profile table Profile definition with candidates and default_bone
+function XBows.register_bone_profile(mesh_name, profile)
+    if type(mesh_name) == 'string' and type(profile) == 'table' then
+        XBows.registered_bone_profiles[mesh_name] = profile
+    end
+end
+
+---Extract optional custom bone pivot from entity definition bones table
+---Supports formats: { Head = { pivot = vector.new(...) } } or { Head = { x=..., y=..., z=... } }
+---@param target ObjectRef
+---@param bone_name string
+---@return Vector|nil
+local function get_target_bone_pivot(target, bone_name)
+    local ent = target.get_luaentity and target:get_luaentity()
+    if not ent then
+        return nil
+    end
+
+    local bones = ent.bones
+    if not bones and ent.name and core.registered_entities[ent.name] then
+        bones = core.registered_entities[ent.name].bones
+    end
+
+    if type(bones) == 'table' then
+        local entry = bones[bone_name]
+        if type(entry) == 'table' then
+            if entry.pivot and type(entry.pivot) == 'table' then
+                return vector.new(entry.pivot.x or 0, entry.pivot.y or 0, entry.pivot.z or 0)
+            elseif entry.x or entry.y or entry.z then
+                return vector.new(entry.x or 0, entry.y or 0, entry.z or 0)
+            end
+        end
+    end
+
+    return nil
+end
+
+---Calculate the appropriate bone, local position, and local rotation for arrow impact dynamically
+---Supports:
+---  1. Connected players and player corpses (character.b3d standard rotation conventions)
+---  2. Mob entities with data-driven bone pivots in ent.bones / def.bones
+---  3. Mob entities with declared bones via dynamic proportional bounding box fitting
+---  4. Generic entities falling back to root node attachment
+---@param target ObjectRef
+---@param position Vector Local position in target's root reference frame (model units, 1 node = 10 units)
 ---@param rotation table Euler angles in degrees { x, y, z }
 ---@return string bone_name Target bone name, or '' if attaching to root
 ---@return Vector bone_pos Local position in bone's reference frame
@@ -1369,25 +1478,6 @@ function XBows.calculate_impact_bone(target, position, rotation)
         return '', position or vector.new(0, 0, 0), rotation or { x = 0, y = 0, z = 0 }
     end
 
-    local is_humanoid = false
-    if target:is_player() then
-        is_humanoid = true
-    else
-        local props = target:get_properties()
-        local mesh = props and props.mesh
-        if mesh and type(mesh) == 'string' then
-            if mesh == 'character.b3d' or mesh:find('^character.*%.b3d$')
-                or mesh:find('3d_armor.*%.b3d$') or mesh:find('skinsdb.*%.b3d$')
-                or mesh:find('x_bows.*character.*%.b3d$') then
-                is_humanoid = true
-            end
-        end
-    end
-
-    if not is_humanoid then
-        return '', position, rotation
-    end
-
     local x = position.x
     local y = position.y
     local z = position.z
@@ -1395,77 +1485,282 @@ function XBows.calculate_impact_bone(target, position, rotation)
     local ry = rotation.y or 0
     local rz = rotation.z or 0
 
-    local bone_name
-    local bone_pos
-    local bone_rot
-
-    if y >= 12.5 then
-        bone_name = 'Head'
-        bone_pos = vector.new(-x, y - 12.8, -z)
-        bone_rot = {
-            x = rx,
-            y = (ry + 180) % 360,
-            z = rz
-        }
-    elseif y < 6.5 then
-        if x > 0 then
-            bone_name = 'Leg_Right'
-            bone_pos = vector.new(1.0 - x, 6.5 - y, z)
-            bone_rot = {
-                x = rx,
-                y = ry,
-                z = (rz + 180) % 360
-            }
-        else
-            bone_name = 'Leg_Left'
-            bone_pos = vector.new(-1.0 - x, 6.5 - y, z)
-            bone_rot = {
-                x = rx,
-                y = ry,
-                z = (rz + 180) % 360
-            }
-        end
-    else
-        -- Mid-torso and arm vertical span
-        if x > 2.0 then
-            bone_name = 'Arm_Right'
-            bone_pos = vector.new(3.15 - x, 12.0 - y, z)
-            bone_rot = {
-                x = rx,
-                y = ry,
-                z = (rz + 180) % 360
-            }
-        elseif x < -2.0 then
-            bone_name = 'Arm_Left'
-            bone_pos = vector.new(-3.15 - x, 12.0 - y, z)
-            bone_rot = {
-                x = rx,
-                y = ry,
-                z = (rz + 180) % 360
-            }
-        else
-            bone_name = 'Body'
-            bone_pos, bone_rot = calculate_body_transform(x, y, z, rx, ry, rz)
-        end
+    local ent = target.get_luaentity and target:get_luaentity()
+    local props = target.get_properties and target:get_properties()
+    local mesh = props and props.mesh
+    if not mesh and ent then
+        mesh = ent.mesh or (ent.initial_properties and ent.initial_properties.mesh)
     end
 
-    -- Verify target supports bone positioning/attachment for this bone if queryable
-    if target.get_bone_position then
-        local bpos = target:get_bone_position(bone_name)
-        if not bpos then
-            -- Target model lacks this bone, try Body fallback
-            local body_bpos = target:get_bone_position('Body')
-            if body_bpos then
+    local mesh_key = mesh
+    if type(mesh_key) == 'string' then
+        mesh_key = mesh_key:match('([^/\\]+%.%w+)$') or mesh_key
+    end
+
+    -- 1. Check if an explicit profile was registered for this mesh
+    local registered_prof = mesh_key and XBows.registered_bone_profiles[mesh_key]
+    if registered_prof then
+        local chosen_bone
+        local chosen_pivot
+        if registered_prof.candidates then
+            for i = 1, #registered_prof.candidates do
+                local c = registered_prof.candidates[i]
+                if c.test(x, y, z) and target_has_bone(target, c.bone) then
+                    chosen_bone = c.bone
+                    chosen_pivot = c.pivot
+                    break
+                end
+            end
+        end
+
+        if not chosen_bone and registered_prof.default_bone
+            and target_has_bone(target, registered_prof.default_bone)
+        then
+            chosen_bone = registered_prof.default_bone
+            chosen_pivot = registered_prof.default_pivot or vector.new(0, 0, 0)
+        end
+
+        if chosen_bone then
+            local bone_pos = vector.new(
+                x - chosen_pivot.x,
+                y - chosen_pivot.y,
+                z - chosen_pivot.z
+            )
+            return chosen_bone, bone_pos, { x = rx, y = ry, z = rz }
+        end
+
+        return '', position, rotation
+    end
+
+    -- 2. Connected players use standard character.b3d model calculations
+    if target:is_player() then
+        local bone_name
+        local bone_pos
+        local bone_rot
+
+        if y >= 12.5 then
+            bone_name = 'Head'
+            bone_pos = vector.new(-x, y - 12.8, -z)
+            bone_rot = {
+                x = rx,
+                y = (ry + 180) % 360,
+                z = rz
+            }
+        elseif y < 6.5 then
+            if x > 0 then
+                bone_name = 'Leg_Right'
+                bone_pos = vector.new(1.0 - x, 6.5 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            else
+                bone_name = 'Leg_Left'
+                bone_pos = vector.new(-1.0 - x, 6.5 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            end
+        else
+            if x > 2.0 then
+                bone_name = 'Arm_Right'
+                bone_pos = vector.new(3.15 - x, 12.0 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            elseif x < -2.0 then
+                bone_name = 'Arm_Left'
+                bone_pos = vector.new(-3.15 - x, 12.0 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            else
+                bone_name = 'Body'
+                bone_pos, bone_rot = calculate_body_transform(x, y, z, rx, ry, rz)
+            end
+        end
+
+        return bone_name, bone_pos, bone_rot
+    end
+
+    -- 3. Check if target entity provides Layer 1 bones table (ent.bones or def.bones)
+    local has_any_bones = false
+    local ent_bones = ent and ent.bones
+    if not ent_bones and ent and ent.name and core.registered_entities[ent.name] then
+        ent_bones = core.registered_entities[ent.name].bones
+    end
+    if type(ent_bones) == 'table' and next(ent_bones) ~= nil then
+        has_any_bones = true
+    end
+
+    if not has_any_bones then
+        -- Character.b3d player corpses or custom humanoid meshes without bones table
+        local is_humanoid = false
+        if mesh and type(mesh) == 'string' then
+            if mesh == 'character.b3d' or mesh:find('^character.*%.b3d$')
+                or mesh:find('3d_armor.*%.b3d$') or mesh:find('skinsdb.*%.b3d$')
+                or mesh:find('x_bows.*character.*%.b3d$') then
+                is_humanoid = true
+            end
+        end
+        if not is_humanoid and ent and ent.is_humanoid then
+            is_humanoid = true
+        end
+
+        if not is_humanoid then
+            return '', position, rotation
+        end
+
+        local bone_name
+        local bone_pos
+        local bone_rot
+
+        if y >= 12.5 then
+            bone_name = 'Head'
+            bone_pos = vector.new(-x, y - 12.8, -z)
+            bone_rot = {
+                x = rx,
+                y = (ry + 180) % 360,
+                z = rz
+            }
+        elseif y < 6.5 then
+            if x > 0 then
+                bone_name = 'Leg_Right'
+                bone_pos = vector.new(1.0 - x, 6.5 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            else
+                bone_name = 'Leg_Left'
+                bone_pos = vector.new(-1.0 - x, 6.5 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            end
+        else
+            if x > 2.0 then
+                bone_name = 'Arm_Right'
+                bone_pos = vector.new(3.15 - x, 12.0 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            elseif x < -2.0 then
+                bone_name = 'Arm_Left'
+                bone_pos = vector.new(-3.15 - x, 12.0 - y, z)
+                bone_rot = {
+                    x = rx,
+                    y = ry,
+                    z = (rz + 180) % 360
+                }
+            else
+                bone_name = 'Body'
+                bone_pos, bone_rot = calculate_body_transform(x, y, z, rx, ry, rz)
+            end
+        end
+
+        if not target_has_bone(target, bone_name) then
+            if target_has_bone(target, 'Body') then
                 bone_name = 'Body'
                 bone_pos, bone_rot = calculate_body_transform(x, y, z, rx, ry, rz)
             else
-                -- Fall back to root node attachment
                 return '', position, rotation
             end
         end
+
+        return bone_name, bone_pos, bone_rot
     end
 
-    return bone_name, bone_pos, bone_rot
+    -- 4. Dynamic Proportional & Data-Driven Bone Fitting for all mob entities
+    local target_vs = (props and props.visual_size) or { x = 1, y = 1, z = 1 }
+    local vs_x = (target_vs.x and target_vs.x > 0) and target_vs.x or 1
+    local vs_y = (target_vs.y and target_vs.y > 0) and target_vs.y or 1
+    local vs_z = (target_vs.z and target_vs.z > 0) and target_vs.z or vs_x
+
+    local box = (props and (props.collisionbox or props.selectionbox))
+    if not box and ent then
+        box = ent.collisionbox or ent.selectionbox
+            or (ent.initial_properties and (ent.initial_properties.collisionbox or ent.initial_properties.selectionbox))
+    end
+
+    local box_min_y = (box and box[2]) or 0.0
+    local box_max_y = (box and box[5]) or 1.8
+    local world_h = math.max(0.1, box_max_y - box_min_y)
+
+    local box_min_x = (box and box[1]) or -0.3
+    local box_max_x = (box and box[4]) or 0.3
+    local world_w = math.max(0.1, box_max_x - box_min_x)
+
+    local box_min_z = (box and box[3]) or -0.3
+    local box_max_z = (box and box[6]) or 0.3
+    local world_d = math.max(0.1, box_max_z - box_min_z)
+
+    local model_h = (world_h * 10.0) / vs_y
+    local model_w = (world_w * 10.0) / vs_x
+    local model_d = (world_d * 10.0) / vs_z
+
+    local y_norm = y / model_h
+    local x_norm = x / (model_w * 0.5)
+
+    local chosen_bone
+    local chosen_pivot
+
+    -- Check candidate bones in anatomical priority
+    -- A. Arms: upper vertical span and wide horizontal span
+    if target_has_bone(target, 'Arm_Right') and y_norm >= 0.40 and x_norm > 0.40 then
+        chosen_bone = 'Arm_Right'
+        chosen_pivot = get_target_bone_pivot(target, 'Arm_Right') or vector.new(0.35 * model_w, 0.68 * model_h, 0)
+    elseif target_has_bone(target, 'Arm_Left') and y_norm >= 0.40 and x_norm < -0.40 then
+        chosen_bone = 'Arm_Left'
+        chosen_pivot = get_target_bone_pivot(target, 'Arm_Left') or vector.new(-0.35 * model_w, 0.68 * model_h, 0)
+    -- B. Head: high vertical hit centered horizontally, or frontal Z hit on horizontal creatures
+    elseif target_has_bone(target, 'Head') and ((y_norm >= 0.65 and math.abs(x_norm) <= 0.40)
+            or (model_d > model_h and z < -0.35 * (model_d * 0.5))) then
+        chosen_bone = 'Head'
+        chosen_pivot = get_target_bone_pivot(target, 'Head') or vector.new(0, 0.78 * model_h, 0)
+    -- C. Legs: lower vertical span
+    elseif target_has_bone(target, 'Leg_Right') and y_norm < 0.45 and x > 0 then
+        chosen_bone = 'Leg_Right'
+        chosen_pivot = get_target_bone_pivot(target, 'Leg_Right') or vector.new(0.18 * model_w, 0.40 * model_h, 0)
+    elseif target_has_bone(target, 'Leg_Left') and y_norm < 0.45 and x <= 0 then
+        chosen_bone = 'Leg_Left'
+        chosen_pivot = get_target_bone_pivot(target, 'Leg_Left') or vector.new(-0.18 * model_w, 0.40 * model_h, 0)
+    -- D. Chest: mid-torso upper hit
+    elseif target_has_bone(target, 'Chest') and y_norm >= 0.45 then
+        chosen_bone = 'Chest'
+        chosen_pivot = get_target_bone_pivot(target, 'Chest') or vector.new(0, 0.52 * model_h, 0)
+    -- E. Abdomen: posterior hit on creatures with abdomen
+    elseif target_has_bone(target, 'Abdomen') and z > 0.20 * (model_d * 0.5) then
+        chosen_bone = 'Abdomen'
+        chosen_pivot = get_target_bone_pivot(target, 'Abdomen') or vector.new(0, 0.50 * model_h, 0.35 * model_d)
+    -- F. Body: standard torso or fallback bone
+    elseif target_has_bone(target, 'Body') then
+        chosen_bone = 'Body'
+        chosen_pivot = get_target_bone_pivot(target, 'Body') or vector.new(0, 0.38 * model_h, 0)
+    end
+
+    if chosen_bone then
+        local bone_pos = vector.new(
+            x - chosen_pivot.x,
+            y - chosen_pivot.y,
+            z - chosen_pivot.z
+        )
+        return chosen_bone, bone_pos, { x = rx, y = ry, z = rz }
+    end
+
+    return '', position, rotation
 end
 
 ---Get all active attached arrow child entities on a target object
@@ -2237,7 +2532,7 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
 
             -- Offset slightly outward along flight path so dynamic mob meshes don't bury the arrow.
             -- For players, keep at 0 so arrow doesn't float away from the player mesh.
-            local outward_offset = is_player and 0.0 or 0.20
+            local outward_offset = is_player and 0.0 or 0.12
             local_x = local_x - (local_dir_x * outward_offset)
             local_y = local_y - (local_dir_y * outward_offset)
             local_z = local_z - (local_dir_z * outward_offset)
@@ -2255,18 +2550,19 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
 
             -- Universal entity scale normalization (Animalia, Creatura, etc.)
             local obj_to_props = target:get_properties()
-            local target_vs = obj_to_props.visual_size or { x = 1, y = 1 }
+            local target_vs = obj_to_props.visual_size or { x = 1, y = 1, z = 1 }
             local vs_x = (target_vs.x and target_vs.x > 0) and target_vs.x or 1
             local vs_y = (target_vs.y and target_vs.y > 0) and target_vs.y or 1
+            local vs_z = (target_vs.z and target_vs.z > 0) and target_vs.z or vs_x
 
             selfObj.object:set_properties({
-                visual_size = { x = 1.0 / vs_x, y = 1.0 / vs_y }
+                visual_size = { x = 1.0 / vs_x, y = 1.0 / vs_y, z = 1.0 / vs_z }
             })
 
             local position = vector.new(
                 (local_x * 10) / vs_x,
                 (local_y * 10) / vs_y,
-                (local_z * 10) / vs_x
+                (local_z * 10) / vs_z
             )
 
             local bone_name, bone_pos, bone_rot = XBows.calculate_impact_bone(target, position, rotation)
