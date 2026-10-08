@@ -1785,7 +1785,7 @@ function XBows.is_valid_player_or_entity(self, object, shooter_name)
 
     -- Do not hit dropped items or other arrow projectiles
     local name = luaentity.name or ''
-    if name == '__builtin:item' or name:find('^x_bows:') or luaentity._is_arrow then
+    if name == '__builtin:item' or name:find('^x_bows:') or luaentity._is_arrow or luaentity._is_projectile or luaentity._shooter then
         return false
     end
 
@@ -2005,6 +2005,26 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
         if pointed_thing.type == 'object'
             and self:is_valid_player_or_entity(pointed_thing.ref, selfObj._user_name)
         then
+            -- Active shield deflection integration with x_player_armor
+            local xpa = rawget(_G, "x_player_armor")
+            if pointed_thing.ref:is_player() and xpa then
+                local flight_dir = (velocity and vector.length(velocity) > 0.001) and vector.normalize(velocity)
+                    or (selfObj._shot_from_pos and vector.direction(selfObj._shot_from_pos, ip_pos))
+                    or vector.new(0, 0, 1)
+                local deflected = xpa.try_deflect_projectile(
+                    pointed_thing.ref, selfObj.object, ip_pos, flight_dir, selfObj
+                )
+                if deflected then
+                    XBowsEntityDef.cleanup(selfObj)
+                    selfObj._attached = false
+                    selfObj._deflected = true
+                    selfObj._step_count = 2
+                    selfObj._old_pos = ip_pos
+                    selfObj._user_name = pointed_thing.ref:get_player_name()
+                    return
+                end
+            end
+
             -- Stop attached particle trails (air trail & bubble trail)
             XBowsEntityDef.cleanup(selfObj)
 
