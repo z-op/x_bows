@@ -1859,7 +1859,14 @@ function XBowsEntityDef.on_death(self, selfObj, killer)
 
     local drop_pos = (selfObj.object and selfObj.object:is_valid() and selfObj.object:get_pos()) or selfObj._old_pos
     if drop_pos then
-        core.item_drop(ItemStack(selfObj._arrow_name), nil, vector.round(drop_pos))
+        local dropped = core.item_drop(ItemStack(selfObj._arrow_name), nil, drop_pos)
+        if dropped and dropped.set_velocity then
+            dropped:set_velocity({
+                x = (math.random() - 0.5) * 2.0,
+                y = 2.0 + math.random() * 1.5,
+                z = (math.random() - 0.5) * 2.0
+            })
+        end
     end
 end
 
@@ -2138,6 +2145,11 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                 punch_fleshy = 0
             end
 
+            local target_ent = not is_player and pointed_thing.ref:get_luaentity()
+            local xmc = rawget(_G, "x_mob_core")
+            local is_x_mob = target_ent and (target_ent._is_x_mob or
+                (xmc and xmc.registered_mobs and xmc.registered_mobs[target_ent.name]))
+
             if is_player then
                 if not pvp_blocked then
                     -- For players: use add_velocity with punch knockback=0 to avoid engine C++ double-knockback jitter
@@ -2146,26 +2158,30 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                     pointed_thing.ref:add_velocity(knockback_vel)
                 end
             else
-                -- For mobs/entities: apply velocity and pass knockback into damage_groups so mobs_redo / mobkit
-                -- receive their intended knockback impulse and properly trigger their runaway flee behavior
+                -- For mobs/entities: apply scaled horizontal velocity with capped vertical lift
                 local mob_kb = knockback
                 local punch_val = selfObj._x_enchanting.punch and selfObj._x_enchanting.punch.value
                 if punch_val and punch_val > 0 then
                     mob_kb = mob_kb * (1.0 + (punch_val / 100.0))
                 end
+                if is_x_mob and target_ent.knockback_mult then
+                    mob_kb = mob_kb * target_ent.knockback_mult
+                end
+                local vertical_lift = math.min(1.8, 0.25 * mob_kb + 0.6)
                 pointed_thing.ref:add_velocity({
                     x = flight_dir.x * mob_kb,
-                    y = 5,
+                    y = vertical_lift,
                     z = flight_dir.z * mob_kb
                 })
             end
 
+            local punch_kb = (is_player or is_x_mob) and 0 or knockback
             pointed_thing.ref:punch(
                 shooter,
                 full_punch_interval,
                 {
                     full_punch_interval = full_punch_interval,
-                    damage_groups = { fleshy = punch_fleshy, knockback = is_player and 0 or knockback }
+                    damage_groups = { fleshy = punch_fleshy, knockback = punch_kb }
                 },
                 flight_dir
             )
@@ -2177,10 +2193,17 @@ function XBowsEntityDef.on_step(self, selfObj, dtime)
                 XBows:show_damage_numbers(selfObj.object:get_pos(), desired_damage, selfObj._is_critical_hit, shooter)
             end
 
-            -- If mob entity died or was removed from this hit, remove arrow immediately.
+            target_ent = target_ent or pointed_thing.ref:get_luaentity()
+            local target_is_dead = pointed_thing.ref:get_hp() <= 0
+                or (target_ent and (target_ent.is_dead or target_ent.state == 'dying' or (target_ent.hp and target_ent.hp <= 0)))
+
+            -- If mob entity died or was removed from this hit, trigger smart drop and remove arrow immediately.
             -- For players, keep the arrow attached so it transfers to their fallen corpse.
-            if not is_player and pointed_thing.ref:get_hp() <= 0 then
-                selfObj.object:remove()
+            if not is_player and target_is_dead then
+                XBowsEntityDef.on_death(nil, selfObj, shooter)
+                if selfObj.object and selfObj.object:is_valid() then
+                    selfObj.object:remove()
+                end
                 return
             end
 
