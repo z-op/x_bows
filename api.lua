@@ -493,7 +493,8 @@ function XBows.register_bow(self, name, def, override)
     if def.custom.recipe then
         core.register_craft({
             output = def.custom.name,
-            recipe = def.custom.recipe
+            recipe = def.custom.recipe,
+            replacements = def.custom.replacements
         })
     end
 
@@ -552,7 +553,8 @@ function XBows.register_arrow(self, name, def)
     if def.custom.recipe then
         core.register_craft({
             output = def.custom.name .. ' ' .. (def.custom.craft_count or 4),
-            recipe = def.custom.recipe
+            recipe = def.custom.recipe,
+            replacements = def.custom.replacements
         })
     end
 
@@ -690,7 +692,8 @@ function XBows.register_quiver(self, name, def)
     if def.custom.recipe then
         core.register_craft({
             output = def.custom.name,
-            recipe = def.custom.recipe
+            recipe = def.custom.recipe,
+            replacements = def.custom.replacements
         })
     end
 
