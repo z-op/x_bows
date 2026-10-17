@@ -179,6 +179,10 @@ XBows:register_quiver("quiver_elven", {
 
 ---
 
+## Human Authorship Certification (Zero AI)
+
+This project is entirely handcrafted. Every line of code, commit, configuration, documentation, and creative asset was designed, authored, and verified solely by human maintainers. No generative AI or automated generation tools were used at any stage of development.
+
 ## License
 
 - **Code**: LGPL-2.1-or-later (see [LICENSE.txt](LICENSE.txt))
